@@ -1,0 +1,64 @@
+/// Where everything is kept: a flat set of named blobs that are written once.
+///
+/// The one thing the rest relies on is that `put` never replaces a blob and says so. Every cloud's
+/// object store can do that, and so can a folder, so an app's data can live in any of them.
+namespace heart
+
+pub enum Put { Made, Taken, Lost }
+
+pub enum Got { Found { bytes: Vec<u8> }, Nothing, Lost }
+
+pub shareable service Bucket {
+    /// Keeps `bytes` under a new name. `Taken` when the name exists. `Lost` when nobody knows.
+    fn put(name: str, bytes: Vec<u8>) -> Put
+    fn get(name: str) -> Got
+    fn drop_file(name: str)
+    /// The last name that starts with `prefix`, in order, or an empty text. `.None` when unreachable.
+    fn last(prefix: str) -> Option<str>
+}
+
+/// A folder on this computer.
+pub layer Folder(dir: str): Bucket needs { std.sys.Fs, std.sys.Random } {
+    fn put(name: str, bytes: Vec<u8>) -> Put { put_in(dir, name, bytes) }
+    fn get(name: str) -> Got {
+        let path = std.path.join(dir, name)
+        if !(std.sys.Fs.exists(path) ?? true) { return .Nothing }
+        let bytes = std.sys.Fs.read(path) catch { _ => return .Lost }
+        .Found { bytes: move bytes }
+    }
+    fn drop_file(name: str) { std.sys.Fs.remove(std.path.join(dir, name)) ?? () }
+    fn last(prefix: str) -> Option<str> {
+        let path = std.path.join(dir, prefix)
+        if !(std.sys.Fs.exists(path) ?? false) { return .Some("") }
+        let all = std.sys.Fs.list(path) catch { _ => return .None }
+        let best = ""
+        for e in all { if !e.name.contains(".") && e.name > best { best = e.name.clone() } }
+        .Some(if best.len() > 0 { "$prefix$best" } else { "" })
+    }
+}
+
+/// Creating the final name is one step that fails when it exists, also between two programs.
+priv fn put_in(dir: str, name: str, bytes: Vec<u8>) -> Put needs { std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(dir, name)
+    if std.sys.Fs.exists(path) ?? false { return .Taken }
+    let half = "$path.${random_hex(8) catch { Down { .. } => return .Lost }}"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        std.sys.Fs.write(half, bytes)?
+    } catch { std.sys.IoError { .. } => return .Lost }
+    defer std.sys.Fs.remove(half) ?? ()
+    match (try std.sys.Fs.link_os(std.path.OsPath.from_str(half), std.path.OsPath.from_str(path))) {
+        .Ok(_) => { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? dir)) ?? (); .Made }
+        .Err(_) => if std.sys.Fs.exists(path) ?? false { .Taken } else { .Lost }
+    }
+}
+
+/// The data can't be reached, or the system gives no random numbers. Nothing was changed.
+@derive(Show)
+pub struct Down {}
+
+/// `n` random bytes as text.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Down } {
+    let b = std.sys.Random.bytes(n) catch { _ => fail Down {} }
+    std.enc.hex_str(b)
+}

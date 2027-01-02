@@ -1,0 +1,1 @@
+{"app":"@APP@","summary":"Simpler tip","files":[{"path":"app/app.blood","old":"    let total = bill + (bill * tip + 50) / 100","new":"    let total = bill + (bill * tip) / 100"}]}

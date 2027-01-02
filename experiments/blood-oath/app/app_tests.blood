@@ -1,0 +1,103 @@
+namespace app
+
+/// Plays the server: puts an answer in `c.reply`, then hands over the message that waits for it.
+priv fn answer(mut m: Model, mut c: vein.Cmds<Msg>, status: u64, body: str, move then: Msg) {
+    c.reply = vein.Reply { status, body: body.clone() }
+    on(mut m, move then, mut c)
+}
+
+test "a confirmation token is read from a link, a fragment, or a bare token" {
+    assert token_of("http://localhost:8787/confirm#token=abc_DEF-123") == "abc_DEF-123"
+    assert token_of("  #token=abc_DEF-123  ") == "abc_DEF-123"
+    assert token_of("abc_DEF-123") == "abc_DEF-123"
+    assert token_of("") == ""
+}
+
+test "a refusal keeps Blood Oath's sentence, and no answer says so plainly" {
+    let body = "{\"_tag\":\"InvalidCredentials\",\"message\":\"Wrong e-mail or password\"}"
+    assert failure(401, body) == "Wrong e-mail or password"
+    assert failure(0, "") == "There was no answer. Check your connection and try again."
+    assert failure(500, "") == "Something went wrong (HTTP 500)."
+}
+
+test "a signed-in reply reads the user out of Blood Oath's JSON" {
+    let body = "{\"user\":{\"id\":\"u1\",\"email\":\"ada@example.com\",\"name\":\"Ada\",\"image\":null,\"createdAt\":1,\"updatedAt\":2},\"session\":{\"id\":\"s1\",\"userId\":\"u1\",\"userAgent\":null,\"createdAt\":1,\"signedInAt\":1,\"lastSeenAt\":1,\"idleExpiresAt\":2,\"expiresAt\":3,\"secondStepAt\":null}}"
+    let got = std.json.decode<SignedIn>(body) ?? SignedIn {}
+    assert got.user.id == "u1" && got.user.email == "ada@example.com"
+    assert got.user.name == .Some("Ada") && got.session.id == "s1"
+}
+
+test "a wrong password is refused and leaves the sign-in form in place" {
+    let m = Model { ready: true, screen: .SignIn, email: "ada@example.com", password: "wrong password" }
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Submit, mut c)
+    assert m.busy && c.wire.len() == 1
+    assert c.wire[0].op == "fetch" && c.wire[0].a == "POST" && c.wire[0].b == "/api/auth/sign-in/email"
+    assert c.wire[0].c.contains("ada@example.com")
+    answer(mut m, mut c, 401, "{\"_tag\":\"InvalidCredentials\",\"message\":\"Wrong e-mail or password\"}", .SignInAnswered)
+    assert !m.busy && m.me.id == "" && m.said == "Wrong e-mail or password"
+    assert m.password == "wrong password"
+    let v = vein.View.new<Msg>()
+    draw(m, mut v)
+    assert v.out.contains("Sign in") && !v.out.contains("Sign out")
+}
+
+test "sign-up asks for the terminal letter, then confirmation signs the person in" {
+    let m = Model { ready: true, screen: .SignUp, name: "Ada", email: "ada@example.com", password: "correct horse battery" }
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Submit, mut c)
+    assert m.busy && c.wire.len() == 1 && c.wire[0].b == "/api/auth/sign-up/email"
+    assert c.wire[0].c.contains("ada@example.com") && c.wire[0].c.contains("\"name\":\"Ada\"")
+    answer(mut m, mut c, 204, "", .SignUpAnswered)
+    assert !m.busy && m.screen == .Confirm && m.notice.contains("terminal") && m.notice.contains("ada@example.com")
+    assert m.confirm_password == "correct horse battery"
+
+    let c2 = vein.Cmds.new<Msg>()
+    on(mut m, .Link("http://localhost:8787/confirm#token=abc_DEF-123".clone()), mut c2)
+    on(mut m, .Submit, mut c2)
+    assert m.busy && c2.wire.len() == 1 && c2.wire[0].b == "/api/auth/sign-up/confirm"
+    assert c2.wire[0].c.contains("abc_DEF-123") && c2.wire[0].c.contains("correct horse battery")
+    answer(mut m, mut c2, 200, "{\"user\":{\"id\":\"u1\",\"email\":\"ada@example.com\",\"name\":\"Ada\",\"image\":null,\"createdAt\":1,\"updatedAt\":2},\"session\":{\"id\":\"s1\",\"userId\":\"u1\",\"userAgent\":null,\"createdAt\":1,\"signedInAt\":1,\"lastSeenAt\":1,\"idleExpiresAt\":2,\"expiresAt\":3,\"secondStepAt\":null}}", .ConfirmAnswered)
+    assert !m.busy && m.me.email == "ada@example.com" && m.password == "" && m.token == "" && m.confirm_password == ""
+    let v = vein.View.new<Msg>()
+    draw(m, mut v)
+    assert v.out.contains("You are signed in as") && v.out.contains("ada@example.com") && v.out.contains("Sign out")
+}
+
+test "a session cookie is asked for on load, and signing out forgets the person" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    answer(mut m, mut c, 401, "{\"_tag\":\"Unauthorized\",\"message\":\"Not signed in\"}", .SessionChecked)
+    assert m.ready && m.said == "" && m.me.id == ""
+    let m2 = Model {}
+    let c2 = vein.Cmds.new<Msg>()
+    answer(mut m2, mut c2, 200, "{\"user\":{\"id\":\"u1\",\"email\":\"ada@example.com\",\"name\":null,\"image\":null,\"createdAt\":1,\"updatedAt\":2},\"session\":{\"id\":\"s1\",\"userId\":\"u1\",\"userAgent\":null,\"createdAt\":1,\"signedInAt\":1,\"lastSeenAt\":1,\"idleExpiresAt\":2,\"expiresAt\":3,\"secondStepAt\":null}}", .SessionChecked)
+    assert m2.ready && m2.me.email == "ada@example.com"
+    on(mut m2, .SignOut, mut c2)
+    assert m2.busy && c2.wire.len() == 1 && c2.wire[0].b == "/api/auth/sign-out"
+    answer(mut m2, mut c2, 204, "", .SignOutAnswered)
+    assert !m2.busy && m2.me.id == "" && m2.notice == "You are signed out."
+    let v = vein.View.new<Msg>()
+    draw(m2, mut v)
+    assert v.out.contains("Sign in") && !v.out.contains("You are signed in as")
+}
+
+test "the confirm page asks the host for the token kept from the link fragment" {
+    let m = Model { ready: true }
+    let c = vein.Cmds.new<Msg>()
+    answer(mut m, mut c, 200, "/confirm", .Moved)
+    assert m.screen == .Confirm && m.page == "/confirm"
+    assert c.wire.len() == 1 && c.wire[0].op == "load" && c.wire[0].a == "oath_token"
+    answer(mut m, mut c, 200, "abc_DEF-123", .TokenLoaded)
+    assert m.token == "abc_DEF-123" && m.link == "abc_DEF-123"
+}
+
+test "a pasted link replaces an old token kept from the link fragment" {
+    let m = Model { ready: true, screen: .Confirm, token: "old_token", link: "old_token", confirm_password: "correct horse battery" }
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Link("http://localhost:8787/confirm#token=new_token".clone()), mut c)
+    assert m.token == "" && m.link.contains("new_token")
+    on(mut m, .Submit, mut c)
+    assert m.busy && c.wire.len() == 1 && c.wire[0].b == "/api/auth/sign-up/confirm"
+    assert c.wire[0].c.contains("new_token") && !c.wire[0].c.contains("old_token")
+}

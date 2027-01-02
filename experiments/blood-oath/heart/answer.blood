@@ -1,0 +1,334 @@
+/// One request from the app, answered. Who may do what is decided here and nowhere else.
+namespace heart
+
+/// A request. `session` is what the browser holds, `from` is where it came from, for limits.
+@derive(std.Json)
+pub struct Ask {
+    pub op: str
+    pub session: str = ""
+    pub from: str = ""
+    pub text: str = ""
+    /// An uploaded file's name and type.
+    pub name: str = ""
+    pub kind: str = ""
+    /// The browser, for telling visitors apart within a day.
+    pub agent: str = ""
+    /// The marks of a file that the browser still has.
+    pub seen: str = ""
+    /// Whether the page watches the table that it lists, and wants the mark of what it gets: see `watch.blood`.
+    pub marks: bool = false
+}
+
+/// `session` is a new one for the browser to hold; an empty one ends it.
+pub struct Reply {
+    pub status: u64 = 200
+    pub kind: str = "application/json"
+    pub body: Vec<u8> = []
+    pub session: Option<str> = .None
+    /// A stored file is shown in the page only when its type is harmless there.
+    pub download: str = ""
+    /// A page of this app to open instead.
+    pub go: str = ""
+    /// Set for a file that not everyone may open: what names its content. A browser asks again each time.
+    /// With a list it is the mark of what was listed.
+    pub mark: str = ""
+}
+
+/// A secret, and the one host it may be sent to.
+@derive(std.Json)
+pub struct Secret { pub name: str, pub host: str, pub value: str }
+
+/// What the server is given besides its code. `key` lets Lovablood manage a published app's data.
+@derive(std.Json)
+pub struct Kept { pub key: str = "", pub secrets: Vec<Secret> = [], pub mail: Mail = Mail {}, pub pay: Pay = Pay {} }
+
+/// What the app declared, and what the person who runs it keeps from it.
+pub struct Rules {
+    pub data: vein.Data
+    pub secrets: Vec<Secret> = []
+    pub salt: str = ""
+    pub mail: Mail = Mail {}
+    pub pay: Pay = Pay {}
+    /// Whether this is the published app. Only that sends email and takes real money.
+    pub public: bool = false
+    pub title: str = ""
+    /// The app's address without a slash at its end.
+    pub site: str = ""
+    /// The app's pages with one address each. A preview's server doesn't know them.
+    pub pages: Vec<str> = []
+    /// The command that runs the app's own check of a row (`check.blood`).
+    pub check: Vec<str> = []
+}
+
+const MAX_ROW: u64 = 64_000
+pub const MAX_FILE: u64 = 10_000_000
+const STRANGE_FILE: str = "Only the person who uploaded a file can put it in a row. Upload it again."
+const SHOWN: u64 = 1000
+const SESSION_MS: u64 = 2_592_000_000
+
+pub fn refuse(status: u64, why: str) -> Reply { Reply { status, kind: "text/plain; charset=utf-8", body: std.bytes.of_str(why) } }
+
+pub fn answer_json(text: str) -> Reply { Reply { body: std.bytes.of_str(text) } }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+priv fn rule_of(d: vein.Data, table: str) -> Option<vein.Rule> {
+    for t in d.tables { if t.name == table { return .Some(t.rule.clone()) } }
+    .None
+}
+
+priv fn mine(who: vein.User, r: Row) -> bool { who.id.len() > 0 && r.owner == who.id }
+
+pub fn may_read(rule: vein.Rule, who: vein.User, r: Row) -> bool {
+    match rule {
+        .Private => mine(who, r)
+        .Team => who.id.len() > 0
+        .Posts | .Wall | .Site => true
+        .Inbox => who.admin
+    }
+}
+
+pub fn may_insert(rule: vein.Rule, who: vein.User) -> bool {
+    match rule {
+        .Private | .Team | .Posts => who.id.len() > 0
+        .Wall | .Inbox => true
+        .Site => who.admin
+    }
+}
+
+pub fn may_change(rule: vein.Rule, who: vein.User, r: Row) -> bool {
+    match rule {
+        .Private => mine(who, r)
+        .Team => who.id.len() > 0
+        .Posts => mine(who, r) || who.admin
+        .Wall | .Inbox | .Site => who.admin
+    }
+}
+
+pub fn allowed(who: vein.Who, u: vein.User) -> bool {
+    match who { .Nobody => false, .Members => u.id.len() > 0, .Admins => u.admin, .Everyone => true }
+}
+
+/// A row as the app sees it: its fields, and the three that the server vouches for.
+pub fn shown(r: Row) -> str {
+    let inner = r.body[1..r.body.len() - 1].clone()
+    let comma = if inner.len() > 0 { "," } else { "" }
+    "{\"id\":${std.json.encode(r.id)},\"owner\":${std.json.encode(r.owner)},\"at\":${r.at}$comma$inner}"
+}
+
+/// The fields to keep from what an app sent, or `.None` when it isn't a small JSON object.
+pub fn fields(text: str) -> Option<str> {
+    if text.len() > MAX_ROW { return .None }
+    fields_in(std.json.decode<std.json.Value>(text) catch { _ => return .None })
+}
+
+/// The same for a value that was read already.
+pub fn fields_in(v: std.json.Value) -> Option<str> {
+    let std.json.Value.Object { keys, values } = v else { return .None }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "id" || keys[i] == "owner" || keys[i] == "at" { continue }
+        parts.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+    }
+    let out = "{${std.text.join(parts, ",")}}"
+    if out.len() > MAX_ROW { .None } else { .Some(out) }
+}
+
+priv fn holds(r: Row, field: str, value: str) -> bool {
+    if field == "id" { return r.id == value }
+    if field == "owner" { return r.owner == value }
+    let v = std.json.decode<std.json.Value>(r.body) catch { _ => return false }
+    let x = v.get(field) ?? return false
+    if x.as_str() is .Some(s) { s == value } else { x.encode() == value }
+}
+
+/// The rows as a JSON list, newest first.
+pub fn listed(rows: Vec<Row>, most: u64) -> str {
+    let out = "["
+    let n = std.num.min(rows.len(), most)
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push(shown(rows[rows.len() - 1 - i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Answers one request. `file` is the body of an upload.
+pub fn answer(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask, file: Vec<u8>) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    route(db, rules, a, file) catch { Down { .. } => refuse(503, "The data can't be reached right now. Nothing was changed. Try again.") }
+}
+
+priv fn route(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask, file: Vec<u8>) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down }
+{
+    if a.op == "sign-up" || a.op == "sign-in" || a.op == "password" || a.op == "sign-out" || a.op == "forgot" || a.op == "reset" { return account(db, rules, a)? }
+    if a.op == "visit" { return visit(db, rules, a)? }
+    // It says nothing about what was due: anyone may ask.
+    if a.op == "jobs" { do_due(db, rules, true)?; return answer_json("{}") }
+    let who = person_of(db, rules, a.session)?
+    // Every other request waits for the address, so a new one is refused until someone lists it here.
+    if who.unconfirmed && !(a.op == "me" || a.op == "list" || a.op == "changes" || a.op == "file" || a.op == "orders" || a.op == "paid" || a.op == "confirm" || a.op == "new-code") { return refuse(403, unconfirmed_words(rules, who)) }
+    match a.op {
+        "me" => if who.id.len() > 0 { answer_json(std.json.encode(who)) } else { refuse(401, "Nobody is signed in.") }
+        "list" => with_mark(a, list_rows(db, rules, who, a)?)
+        "changes" => changes(db, rules, who, a)?
+        "insert" | "update" | "delete" => change_row(db, rules, who, a)?
+        "upload" => upload(db, rules, who, a, file)?
+        "file" => stored(db, rules, who, a.text, a.seen)?
+        "call" => call(db, rules, who, a)
+        "buy" => buy(db, rules, who, a)?
+        "orders" => if who.id.len() > 0 { answer_json(orders_json(orders(db, rules, who.id)?, false)) } else { refuse(401, "Sign in first.") }
+        "paid" => came_back(db, rules, a)?
+        "confirm" => confirm(db, rules, who, a)?
+        "new-code" => send_again(db, rules, who, a)?
+        _ => refuse(404, "There is no such request.")
+    }
+}
+
+priv fn row_ask(a: Ask) -> Option<vein.RowAsk> { (try std.json.decode<vein.RowAsk>(a.text)).ok() }
+
+/// Why a table that has to be paid for stays closed to `who`, or `.None` when it is open.
+priv fn unpaid(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, table: str) -> Option<Reply> needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let at = rules.data.tables.find_index({ t => t.name == table }) ?? return .None
+    let prices = rules.data.tables[at].paid.clone()
+    if prices.len() == 0 || who.admin { return .None }
+    if who.id.len() == 0 { return .Some(refuse(401, "Sign in first.")) }
+    if has_paid(db, rules, who.id, prices)? { return .None }
+    let labels: Vec<str> = []
+    for p in rules.data.prices { if prices.contains(p.name) { labels.push(p.label.clone()) } }
+    .Some(refuse(402, "This is only for people who paid for ${std.text.join(labels, " or ")}."))
+}
+
+/// A rule that nothing satisfies answers so, instead of an empty list that looks like no data.
+priv fn shut(rule: vein.Rule, who: vein.User) -> Option<Reply> {
+    if rule is .Private | .Team && who.id.len() == 0 { return .Some(refuse(401, "Sign in first.")) }
+    if rule is .Inbox && !who.admin { return .Some(refuse(if who.id.len() == 0 { 401 } else { 403 }, "Only an admin can see this.")) }
+    .None
+}
+
+priv fn list_rows(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let .Some(q) = row_ask(a) else { return refuse(400, "That request isn't valid.") }
+    let .Some(rule) = rule_of(rules.data, q.table) else { return refuse(404, "The app has no table ${q.table}.") }
+    if shut(rule, who) is .Some(why) { return why.clone() }
+    if unpaid(db, rules, who, q.table)? is .Some(why) { return why.clone() }
+    let (all, mark) = look(db, { mut s => (s.rows(q.table), if a.marks { s.mark(rule, q.table, who) } else { "" }) })?
+    let some: Vec<Row> = []
+    for r in all { if may_read(rule, who, r) && (q.field.len() == 0 || holds(r, q.field, q.value)) { some.push(r.clone()) } }
+    Reply { body: std.bytes.of_str(listed(some, SHOWN)), mark }
+}
+
+priv fn change_row(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let .Some(q) = row_ask(a) else { return refuse(400, "That request isn't valid.") }
+    let .Some(rule) = rule_of(rules.data, q.table) else { return refuse(404, "The app has no table ${q.table}.") }
+    let no = refuse(if who.id.len() == 0 { 401 } else { 403 }, if who.id.len() == 0 { "Sign in first." } else { "You can't change this." })
+    if a.op == "insert" && !may_insert(rule, who) { return no }
+    // Before anything about a row is said: whether one exists is part of what is paid for.
+    if unpaid(db, rules, who, q.table)? is .Some(why) { return why.clone() }
+    let body = if a.op == "delete" { "{}" } else {
+        let .Some(kept) = fields(q.row) else { return refuse(400, "A row must be a JSON object of at most 64 KB.") }
+        kept
+    }
+    if a.op == "insert" {
+        if who.id.len() == 0 && !allow(db, "insert ${a.from}", 30, 60) { return refuse(429, "That was a lot at once. Wait a minute.") }
+        let now = now_ms()
+        let r = Row { id: random_hex(12)?, owner: who.id.clone(), at: now, body, changed: now }
+        let done = change_checked(db, rules, who, a.from, q.table, { s =>
+            if strange_file(s, rules, who, "", r.body) { return Plan { reply: refuse(403, STRANGE_FILE) } }
+            Plan { changes: [Change { table: q.table.clone(), row: r.clone() }], reply: answer_json(shown(r)) }
+        })?
+        if done.status == 200 { notify(db, rules, who, q.table, r) }
+        return done
+    }
+    let now = now_ms()
+    // Deleting a row is never checked.
+    change_checked(db, rules, who, a.from, if a.op == "delete" { "" } else { q.table.clone() }, { s =>
+        let .Some(old) = s.row(q.table, q.id) else { return Plan { reply: refuse(404, "That row doesn't exist.") } }
+        if !may_change(rule, who, old) {
+            // Whether someone else's private row exists is private too.
+            return Plan { reply: if may_read(rule, who, old) { no.clone() } else { refuse(404, "That row doesn't exist.") } }
+        }
+        if strange_file(s, rules, who, old.body, body) { return Plan { reply: refuse(403, STRANGE_FILE) } }
+        let next = Row { id: old.id.clone(), owner: old.owner.clone(), at: old.at, body: body.clone(), changed: now }
+        let gone = a.op == "delete"
+        Plan { changes: [Change { table: q.table.clone(), gone, row: next.clone() }], reply: answer_json(if gone { "{}" } else { shown(next) }) }
+    })?
+}
+
+/// Files are ordinary blobs with a row in `_files` that names them.
+@derive(std.Json)
+pub struct About { pub name: str, pub kind: str, pub size: u64 }
+
+priv fn upload(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask, file: Vec<u8>) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    if !allowed(rules.data.uploads, who) { return refuse(if who.id.len() == 0 { 401 } else { 403 }, if who.id.len() == 0 { "Sign in first." } else { "You can't upload files here." }) }
+    if file.len() == 0 { return refuse(400, "That file is empty.") }
+    if file.len() > MAX_FILE { return refuse(413, "Files can be 10 MB at most.") }
+    let key = if who.id.len() > 0 { "upload ${who.id}" } else { "upload ${a.from}" }
+    if !allow(db, key, 60, 3600) { return refuse(429, "That was a lot of files at once. Try again later.") }
+    let id = random_hex(16)?
+    let about = About { name: short_name(a.name), kind: safe_kind(a.kind), size: file.len() }
+    if !(Bucket.put("files/$id", file) is .Made) { fail Down {} }
+    let r = Row { id: id.clone(), owner: who.id.clone(), at: now_ms(), body: std.json.encode(about) }
+    let said = std.json.encode(vein.File { id: id.clone(), name: about.name.clone(), kind: about.kind.clone(), size: about.size, url: "_files/$id" })
+    change(db, { _s => Plan { changes: [Change { table: "_files", row: r.clone() }], reply: answer_json(said) } })?
+}
+
+priv fn short_name(s: str) -> str {
+    let out = s.trim().replace("\"", "").replace("\\", "").replace("/", "").replace("\n", " ").replace("\r", " ")
+    if out.len() == 0 { return "file" }
+    out[0..out.floor_char_boundary(120)].clone()
+}
+
+/// A type as it may stand in a header.
+priv fn safe_kind(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if !(std.text.is_ascii_alnum(b[i]) || b[i] == '/' || b[i] == '-' || b[i] == '+' || b[i] == '.') { return "application/octet-stream" } }
+    if b.len() == 0 || b.len() > 100 { "application/octet-stream" } else { s.clone() }
+}
+
+/// Fills `{NAME}` from the secrets that may go to `host`. `.None` when one is missing.
+pub fn filled(text: str, secrets: Vec<Secret>, host: str) -> Option<str> {
+    let out = ""
+    let parts = text.split("{")
+    for i in 0..parts.len() {
+        if i == 0 { out.push(parts[0]); continue }
+        let end = parts[i].find("}") ?? return .None
+        let name = parts[i][0..end].clone()
+        let found = false
+        for s in secrets { if s.name == name && s.host == host && !found { out.push(s.value); found = true } }
+        if !found { return .None }
+        out.push(parts[i][end + 1..parts[i].len()])
+    }
+    .Some(out)
+}
+
+/// A path that can only add to a service's address.
+pub fn safe_path(p: str) -> bool {
+    if p.len() > 2000 || p.starts_with("/") || p.contains("..") { return false }
+    let b = std.bytes.of_str(p)
+    for i in 0..b.len() { if b[i] <= 32 || b[i] >= 127 || b[i] == '\\' || b[i] == '#' || b[i] == '"' { return false } }
+    true
+}
+
+priv fn call(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let q = std.json.decode<vein.CallAsk>(a.text) catch { _ => return refuse(400, "That request isn't valid.") }
+    for s in rules.data.services {
+        if s.name != q.service { continue }
+        if !allowed(s.who, who) { return refuse(if who.id.len() == 0 { 401 } else { 403 }, "Sign in first.") }
+        if !safe_path(q.path) { return refuse(400, "That path isn't valid.") }
+        let key = if who.id.len() > 0 { "call ${who.id}" } else { "call ${a.from}" }
+        if !allow(db, key, if who.id.len() > 0 { 60 } else { 15 }, 60) { return refuse(429, "That was a lot at once. Wait a minute.") }
+        let host = s.host()
+        let missing = refuse(424, "A secret for ${s.name} is missing. Add it under Secrets in Lovablood.")
+        let .Some(url) = filled(s.url, rules.secrets, host) else { return missing }
+        let headers: Vec<str> = []
+        for h in s.headers { let .Some(one) = filled(h, rules.secrets, host) else { return missing }; headers.push(one) }
+        if q.body.len() > 0 { headers.push("content-type: application/json") }
+        let r = curl(if q.body.len() > 0 { "POST" } else { "GET" }, "$url${q.path}", headers, if q.body.len() > 0 { .Some(std.bytes.of_str(q.body)) } else { .None }, 120)
+        if r.status == 0 { return refuse(502, "${s.name} didn't answer.") }
+        return Reply { status: r.status, kind: "text/plain; charset=utf-8", body: r.body.clone() }
+    }
+    refuse(404, "The app has no service ${q.service}.")
+}

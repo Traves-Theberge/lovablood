@@ -136,6 +136,13 @@ pub fn rename(dir: str, name: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// Gives a project that was opened from a file the name it had before, if it is one a person could choose.
+pub fn name_as_before(dir: str, id: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let n = name.trim().replace("\n", " ")
+    if n.len() == 0 || n.len() > 80 { return }
+    std.sys.write_text(own(dir, "info.json"), std.json.encode(Info { name: free_name(n, id) })) ?? ()
+}
+
 pub fn dir_of(id: str) -> str needs { std.sys.Env } { std.path.join(projects_dir(), id) }
 
 pub fn own(dir: str, name: str) -> str { std.path.join(std.path.join(dir, ".lovablood"), name) }

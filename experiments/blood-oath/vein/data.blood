@@ -1,0 +1,398 @@
+/// What an app keeps on its server, and who may see and change it. The app only declares it, in
+/// `app.data()`. The server enforces it, so nothing that runs in a browser can go around it.
+namespace vein
+
+/// Who may use a table. An admin is a person marked as one in Lovablood's Users panel.
+///
+/// | Rule | Read | Insert | Update and delete |
+/// |---|---|---|---|
+/// | `Private` | your own rows | signed in | your own rows |
+/// | `Team` | signed in | signed in | signed in |
+/// | `Posts` | everyone | signed in | your own rows, and admins |
+/// | `Wall` | everyone | everyone | admins |
+/// | `Inbox` | admins | everyone | admins |
+/// | `Site` | everyone | admins | admins |
+@derive(std.Json, Eq, Show)
+pub enum Rule { Private, Team, Posts, Wall, Inbox, Site }
+
+/// `Open`: anyone can sign up. `Closed`: people are added in Lovablood. `Off`: nobody signs in.
+@derive(std.Json, Eq, Show)
+pub enum Accounts { Off, Open, Closed }
+
+@derive(std.Json, Eq, Show)
+pub enum Who { Nobody, Members, Admins, Everyone }
+
+/// Who may open an uploaded file. `Open`: whoever has its address, which can't be guessed but can be passed on.
+/// `Rows`: whoever may read a row that holds the file's `url` or `id`, by that table's `rule` and `paid`. Nobody can
+/// open one that no row holds, and only the person who uploaded a file can put it in a row.
+@derive(std.Json, Eq, Show)
+pub enum Files { Open, Rows }
+
+/// `paid` names prices. Then only someone who paid for one of them, and still has it, may use the
+/// table, as far as `rule` lets them. Admins needn't pay.
+///
+/// `check: .By(function)` lets a function of the app refuse a row that is about to be added or changed: a
+/// `fn(vein.Check) -> Option<str>`, whose answer is the reason. `sees` names the other tables that it looks at.
+@derive(std.Json)
+pub struct Table { pub name: str, pub rule: Rule, pub paid: Vec<str> = [], pub check: CheckedBy = .Nobody, pub sees: Vec<str> = [] }
+
+/// Another company's HTTP API that the server calls for the app, with secrets the browser never sees.
+/// `url` ends with `/`. `{NAME}` in `url` or a header stands for the secret of that name.
+@derive(std.Json)
+pub struct Service { pub name: str, pub url: str, pub headers: Vec<str> = [], pub who: Who = .Members }
+
+/// Who gets an email: the person who runs the app, or the signed-in person who added the row.
+@derive(std.Json, Eq, Show)
+pub enum To { Owner, Member }
+
+/// An email that the server sends for each new row of `table`. `{field}` stands for the row's field.
+@derive(std.Json)
+pub struct Email { pub name: str, pub table: str, pub to: To = .Owner, pub subject: str, pub text: str }
+
+@derive(std.Json, Eq, Show)
+pub enum Every { Once, Month, Year }
+
+/// Something to pay for. `cents` is in the smallest unit of `currency`, for one of it.
+@derive(std.Json)
+pub struct Price { pub name: str, pub label: str, pub cents: u64, pub every: Every = .Once, pub currency: str = "usd" }
+
+/// `Summary` emails the owner the rows that were added to `table` since the last one, or nothing when there
+/// are none. `Reminder` emails the person who added a row, once, when the time in its `field` has come.
+/// `Cleanup` deletes the rows that were added more than `days` days ago.
+@derive(std.Json, Eq, Show)
+pub enum Does { Summary, Reminder, Cleanup }
+
+@derive(std.Json, Eq, Show)
+pub enum Often { Hour, Day, Week }
+
+/// Something the app's server does by itself, on time. `at` is a time on the clock such as `08:00`, and `day` a
+/// weekday such as `monday`, for a job of every week. Both are in `zone`, a time zone's name such as `Europe/Oslo`.
+/// `subject` and `text` are the email's words, where `{field}` stands for the row's field. In a summary `text` is
+/// repeated for each row, and `{count}` in `subject` is how many there are. A reminder's `field` holds what a
+/// field of kind `date` or `datetime-local` gives.
+@derive(std.Json)
+pub struct Job { pub name: str, pub does: Does, pub table: str, pub every: Often = .Day, pub at: str = "", pub day: str = "", pub zone: str = "", pub subject: str = "", pub text: str = "", pub field: str = "", pub days: u64 = 0 }
+
+/// The pages that the rows of `table` fill. `path` is a page's address as in `cmds.pages`, such as `/recipes/*`.
+/// The text of a row's `field`, encoded by [[to_part]], stands in place of the star: its `id`, or a field such as `slug`.
+/// Everyone must be able to read the table.
+@derive(std.Json)
+pub struct RowPages { pub path: str, pub table: str, pub field: str = "id" }
+
+@derive(std.Json)
+pub struct Data {
+    pub accounts: Accounts = .Off
+    pub tables: Vec<Table> = []
+    pub uploads: Who = .Nobody
+    /// Who may open what was uploaded. Without it every file is `Open`.
+    pub files: Files = .Open
+    pub services: Vec<Service> = []
+    /// Whether the published app counts its visits, for Lovablood's Analytics screen.
+    pub visits: bool = false
+    /// Asks search engines to leave the app out. It is not a lock: anyone with the address gets in.
+    pub hidden: bool = false
+    pub emails: Vec<Email> = []
+    /// Whether people who forgot their password can get a code by email.
+    pub resets: bool = false
+    /// Whether people who sign up show with a code by email that the address is theirs. Until then they
+    /// can look, but not add, change, upload, buy or use a service. Nobody who had an account before is asked.
+    pub confirms: bool = false
+    pub prices: Vec<Price> = []
+    /// What the server does by itself: summaries, reminders and cleanups.
+    pub jobs: Vec<Job> = []
+    /// Which tables fill the pages below an address with a star, so that the sitemap lists a page for each row.
+    pub row_pages: Vec<RowPages> = []
+}
+
+/// Whether the app needs a server that remembers anything or holds a secret.
+pub fn Data.is_empty(d: Data) -> bool {
+    d.accounts == .Off && d.tables.len() == 0 && d.uploads == .Nobody && d.services.len() == 0 && !d.visits && d.emails.len() == 0 && d.prices.len() == 0
+}
+
+/// Names that go into addresses and files: lowercase letters, digits and `_`, from a letter on.
+pub fn plain_name(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 40 || !std.text.is_ascii_lower(b[0]) { return false }
+    for i in 0..b.len() { if !(std.text.is_ascii_lower(b[i]) || std.text.is_ascii_digit(b[i]) || b[i] == '_') { return false } }
+    true
+}
+
+/// The names between braces, each once: the secrets a service needs.
+pub fn Service.secrets(s: Service) -> Vec<str> {
+    let out: Vec<str> = []
+    let texts: Vec<str> = [s.url.clone()]
+    for h in s.headers { texts.push(h.clone()) }
+    for t in texts {
+        let parts = t.split("{")
+        for i in 1..parts.len() {
+            let end = parts[i].find("}") ?? continue
+            let name = parts[i][0..end].clone()
+            if !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// Where a service's requests go, and so the only place its secrets may go.
+pub fn Service.host(s: Service) -> str {
+    let rest = s.url.strip_prefix("https://") ?? ""
+    let end = rest.find("/") ?? rest.len()
+    rest[0..end].clone()
+}
+
+/// Whether paying for `price` opens a table. Only someone signed in can buy it: a payment without
+/// an account would open nothing.
+pub fn Data.opens(d: Data, price: str) -> bool { d.tables.any({ t => t.paid.contains(price) }) }
+
+priv fn Data.paid_problem(d: Data) -> str {
+    for t in d.tables {
+        if t.paid.len() == 0 { continue }
+        for p in t.paid { if !d.prices.any({ x => x.name == p }) { return "The table ${t.name} is for people who paid for \"$p\", which isn't a declared price." } }
+        if d.accounts == .Off { return "The table ${t.name} is for people who paid, so set accounts to .Open or .Closed." }
+        if t.rule == .Inbox { return "Only admins read the table ${t.name}, so paying can't open it. Give it another rule or no paid." }
+    }
+    ""
+}
+
+/// Whether someone who isn't signed in and paid nothing can read every row.
+pub fn Table.is_open(t: Table) -> bool { t.paid.len() == 0 && (t.rule is .Posts | .Wall | .Site) }
+
+/// Whether `path` can stand for a page for each row: `/recipes/*`, without anything that needs encoding.
+priv fn starred(path: str) -> bool {
+    if !path.starts_with("/") || !path.ends_with("/*") || path.starts_with("/_") || path.contains("//") { return false }
+    let b = std.bytes.of_str(path[0..path.len() - 1])
+    for i in 0..b.len() { if !(std.text.is_ascii_alnum(b[i]) || b[i] == '/' || b[i] == '-' || b[i] == '_' || b[i] == '.' || b[i] == '~') { return false } }
+    true
+}
+
+priv fn Data.row_page_problem(d: Data) -> str {
+    let paths: Vec<str> = []
+    for p in d.row_pages {
+        if !starred(p.path) { return "The path \"${p.path}\" in row_pages must be a page's address that ends in /*, such as /recipes/*." }
+        if paths.contains(p.path) { return "Two tables fill ${p.path} in row_pages. Give each an address of its own." }
+        paths.push(p.path.clone())
+        let at = d.tables.find_index({ t => t.name == p.table }) ?? return "The pages ${p.path} are filled by the table \"${p.table}\", which isn't declared."
+        if !d.tables[at].is_open() { return "The sitemap would show the rows of ${p.table} to everyone, but not everyone may read that table. Take ${p.path} out of row_pages." }
+        if p.field.trim().len() == 0 || p.field == "owner" || p.field == "at" { return "The pages ${p.path} need field: id, or a field of the row that no two rows share, such as slug." }
+    }
+    ""
+}
+
+/// The names that a weekday can have, Monday first.
+pub const WEEKDAYS: Vec<str> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// The minutes since midnight in a time such as `09:00`.
+pub fn minutes_of(at: str) -> Option<u64> {
+    let b = std.bytes.of_str(at)
+    if b.len() != 5 || b[2] != ':' { return .None }
+    for i in [0u64, 1, 3, 4] { if b[i] < '0' || b[i] > '9' { return .None } }
+    let hour = std.num.parse_u64(at[0..2]) ?? return .None
+    let minute = std.num.parse_u64(at[3..5]) ?? return .None
+    if hour < 24 && minute < 60 { .Some(hour * 60 + minute) } else { .None }
+}
+
+/// Whether `zone` can be a time zone's name. It becomes part of a path and of a process's environment.
+pub fn valid_zone(zone: str) -> bool {
+    if zone.len() > 64 { return false }
+    for part in zone.split("/") {
+        let b = std.bytes.of_str(part)
+        if b.len() == 0 || !std.text.is_ascii_alpha(b[0]) { return false }
+        for i in 0..b.len() { if !std.text.is_ascii_alnum(b[i]) && b[i] != '_' && b[i] != '-' && b[i] != '+' { return false } }
+    }
+    true
+}
+
+/// The oldest that a cleanup can let rows become, in days.
+const LONGEST: u64 = 3650
+
+priv fn Data.job_problem(d: Data) -> str {
+    let names: Vec<str> = []
+    for j in d.jobs {
+        if !plain_name(j.name) || names.contains(j.name) { return "The job name \"${j.name}\" must be unique, in lowercase letters, digits and _." }
+        names.push(j.name.clone())
+        if !d.tables.any({ t => t.name == j.table }) { return "The job ${j.name} is about the table \"${j.table}\", which isn't declared." }
+        if j.every == .Hour && (j.at.len() > 0 || j.day.len() > 0) { return "The job ${j.name} runs every hour, so it has no at and no day." }
+        if j.every != .Hour && minutes_of(j.at) is .None { return "The job ${j.name} needs at, a time such as 08:00." }
+        if j.every == .Week && !WEEKDAYS.contains(j.day) { return "The job ${j.name} runs every week, so it needs day, such as monday." }
+        if j.every == .Day && j.day.len() > 0 { return "The job ${j.name} runs every day, so it has no day." }
+        if (j.every != .Hour || j.does == .Reminder || j.zone.len() > 0) && !valid_zone(j.zone) { return "The job ${j.name} needs zone, a time zone's name such as Europe/Oslo." }
+        if (j.does == .Reminder) != (j.field.len() > 0) { return if j.does == .Reminder { "The reminder ${j.name} needs field, the row's field that holds the time." } else { "The job ${j.name} has a field, which only a reminder uses." } }
+        if j.does == .Cleanup {
+            if j.days == 0 || j.days > LONGEST { return "The cleanup ${j.name} needs days, from 1 to $LONGEST: how old a row may become." }
+            if j.subject.len() + j.text.len() > 0 { return "The cleanup ${j.name} sends no email, so it has no subject and no text." }
+            continue
+        }
+        if j.days > 0 { return "The job ${j.name} has days, which only a cleanup uses." }
+        if j.subject.trim().len() == 0 || j.text.trim().len() == 0 { return "The job ${j.name} sends an email, so it needs subject and text." }
+        if j.does == .Reminder && d.accounts == .Off { return "The reminder ${j.name} is for people who signed in, so set accounts to .Open or .Closed." }
+    }
+    ""
+}
+
+/// What is wrong with a declaration, or an empty text.
+pub fn Data.problem(d: Data) -> str {
+    let names: Vec<str> = []
+    for t in d.tables {
+        if !plain_name(t.name) { return "The table name \"${t.name}\" must be lowercase letters, digits and _." }
+        if names.contains(t.name) { return "There are two tables called ${t.name}." }
+        names.push(t.name.clone())
+        let signs_in = t.rule is .Private | .Team | .Posts
+        if signs_in && d.accounts == .Off { return "The table ${t.name} is for people who signed in, so set accounts to .Open or .Closed." }
+    }
+    if d.uploads is .Members | .Admins && d.accounts == .Off { return "Uploads are for people who signed in, so set accounts to .Open or .Closed." }
+    if d.files == .Rows && d.uploads != .Nobody && d.tables.len() == 0 { return "files: .Rows opens a file to who may read a row that holds it, so declare a table for those rows." }
+    let services: Vec<str> = []
+    for s in d.services {
+        if !plain_name(s.name) || services.contains(s.name) { return "The service name \"${s.name}\" must be unique, in lowercase letters, digits and _." }
+        services.push(s.name.clone())
+        if !s.url.starts_with("https://") || !s.url.ends_with("/") { return "The url of service ${s.name} must start with https:// and end with /." }
+        if s.host().contains("{") { return "The host of service ${s.name} can't be a secret." }
+        if s.who is .Members | .Admins && d.accounts == .Off { return "The service ${s.name} is for people who signed in, so set accounts to .Open or .Closed." }
+    }
+    for e in d.emails {
+        if !names.contains(e.table) { return "The email ${e.name} is for new rows of the table \"${e.table}\", which isn't declared." }
+        if e.to == .Member && d.accounts == .Off { return "The email ${e.name} is for people who signed in, so set accounts to .Open or .Closed." }
+    }
+    if d.resets && d.accounts == .Off { return "resets is for people with accounts, so set accounts to .Open or .Closed." }
+    if d.confirms && d.accounts == .Off { return "confirms is for people who sign up, so set accounts to .Open." }
+    let prices: Vec<str> = []
+    for p in d.prices {
+        if !plain_name(p.name) || prices.contains(p.name) { return "The price name \"${p.name}\" must be unique, in lowercase letters, digits and _." }
+        prices.push(p.name.clone())
+        if p.label.trim().len() == 0 { return "The price ${p.name} needs a label, which the customer sees." }
+        if p.cents == 0 || p.cents > 99_999_999 { return "The price ${p.name} must be more than 0, in cents." }
+        if p.currency.len() != 3 || !plain_name(p.currency) { return "The currency of ${p.name} must be three lowercase letters, such as usd." }
+        if p.every != .Once && d.accounts == .Off { return "The price ${p.name} repeats, so people need accounts: set accounts to .Open or .Closed." }
+    }
+    for wrong in [d.job_problem(), d.paid_problem(), d.check_problem()] { if wrong.len() > 0 { return wrong.clone() } }
+    d.row_page_problem()
+}
+
+/// Someone who signed in, as `cmds.me`, `cmds.sign_in` and `cmds.sign_up` answer. `unconfirmed` means that
+/// the app has `confirms` and still waits for the code it emailed them.
+@derive(std.Json, Eq)
+pub struct User { pub id: str = "", pub email: str = "", pub admin: bool = false, pub unconfirmed: bool = false }
+
+/// An uploaded file, as the server answers `v.files` with the url `_files`. `url` works in `v.image` and `v.link`.
+@derive(std.Json, Eq)
+pub struct File { pub id: str = "", pub name: str = "", pub kind: str = "", pub size: u64 = 0, pub url: str = "" }
+
+// What the commands below send. The server reads the same types.
+
+@derive(std.Json)
+pub struct RowAsk { pub table: str = "", pub id: str = "", pub field: str = "", pub value: str = "", pub row: str = "" }
+
+/// A page's question whether tables that it watches changed. `mark` is the server's own word for what it had then.
+@derive(std.Json)
+pub struct Watched { pub name: str = "", pub mark: str = "" }
+
+@derive(std.Json)
+pub struct WatchAsk { pub tables: Vec<Watched> = [] }
+
+@derive(std.Json)
+pub struct PersonAsk { pub email: str = "", pub password: str = "", pub next: str = "" }
+
+@derive(std.Json)
+pub struct CallAsk { pub service: str = "", pub path: str = "", pub body: str = "" }
+
+@derive(std.Json)
+pub struct BuyAsk { pub price: str = "", pub quantity: u64 = 1, pub note: str = "", pub back: str = "/" }
+
+/// What someone bought. `state` is `paid`, `waiting` while a bank is slow, `refunded` when all the
+/// money went back, or `ended` for a subscription that is over or unpaid. An unpaid one is `paid` again
+/// after a late payment. `cents` is the total. `trial` marks a test payment, with no real money. Only
+/// the owner's own screen gets `email`, `refunded`, which is how much went back, and `blind`, when the
+/// Stripe key may not look for refunds.
+@derive(std.Json, Eq)
+pub struct Order { pub id: str = "", pub price: str = "", pub label: str = "", pub quantity: u64 = 1, pub cents: u64 = 0, pub currency: str = "", pub every: str = "", pub note: str = "", pub state: str = "", pub at: u64 = 0, pub email: str = "", pub trial: bool = false, pub refunded: u64 = 0, pub blind: bool = false }
+
+/// The rows of `table` that this person may read, newest first, 1000 at most, as a JSON list. Each
+/// row has its own fields and `id`, `owner` and `at`, which is when it was made, in milliseconds.
+/// The status is 401 for someone who has to sign in, and 402 for someone who has to pay first.
+pub fn Cmds.list<Msg>(mut c: Cmds<Msg>, table: str, move then: Msg) {
+    c.queue("data", "list", std.json.encode(RowAsk { table: table.clone() }), "", .Some(move then))
+}
+
+/// Like `list`, for the rows whose `field` is `value`.
+pub fn Cmds.list_where<Msg>(mut c: Cmds<Msg>, table: str, field: str, value: str, move then: Msg) {
+    c.queue("data", "list", std.json.encode(RowAsk { table: table.clone(), field: field.clone(), value: value.clone() }), "", .Some(move then))
+}
+
+/// Sends `then` soon after someone changed what this person may read of `table`, whoever it was, and after they signed in
+/// or out. Call it once for each table, in `start`. The message carries no rows: list them again when it arrives. It has
+/// the table's name in `cmds.reply.body`. It comes after about 3 seconds, or up to 30 when nothing has happened on the page
+/// for some minutes, and not while the page is hidden, but then as soon as it is shown again.
+pub fn Cmds.watch<Msg>(mut c: Cmds<Msg>, table: str, move then: Msg) {
+    let at = c.watched.find_index({ w => w.0 == table }) ?? c.watched.len()
+    if at < c.watched.len() { c.watched[at] = (table.clone(), move then) } else { c.watched.push((table.clone(), move then)) }
+    c.queue("watch", table, "$at", "", .None)
+}
+
+/// Adds a row from a JSON object. The answer is the row with its `id`.
+pub fn Cmds.insert<Msg>(mut c: Cmds<Msg>, table: str, row: str, move then: Msg) {
+    c.queue("data", "insert", std.json.encode(RowAsk { table: table.clone(), row: row.clone() }), "", .Some(move then))
+}
+
+/// Replaces all fields of row `id`. The answer is the new row.
+pub fn Cmds.update<Msg>(mut c: Cmds<Msg>, table: str, id: str, row: str, move then: Msg) {
+    c.queue("data", "update", std.json.encode(RowAsk { table: table.clone(), id: id.clone(), row: row.clone() }), "", .Some(move then))
+}
+
+/// Deletes row `id`.
+pub fn Cmds.delete<Msg>(mut c: Cmds<Msg>, table: str, id: str, move then: Msg) {
+    c.queue("data", "delete", std.json.encode(RowAsk { table: table.clone(), id: id.clone() }), "", .Some(move then))
+}
+
+/// Who is signed in, as a [[User]]. The status is 401 when nobody is.
+pub fn Cmds.me<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("data", "me", "", "", .Some(move then)) }
+
+/// Makes an account and signs in. The answer is a [[User]], or a sentence that says what is wrong.
+pub fn Cmds.sign_up<Msg>(mut c: Cmds<Msg>, email: str, password: str, move then: Msg) {
+    c.queue("data", "sign-up", std.json.encode(PersonAsk { email: email.clone(), password: password.clone() }), "", .Some(move then))
+}
+
+/// Signs in. It answers as `sign_up` does.
+pub fn Cmds.sign_in<Msg>(mut c: Cmds<Msg>, email: str, password: str, move then: Msg) {
+    c.queue("data", "sign-in", std.json.encode(PersonAsk { email: email.clone(), password: password.clone() }), "", .Some(move then))
+}
+
+/// Signs out in this browser.
+pub fn Cmds.sign_out<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("data", "sign-out", "", "", .Some(move then)) }
+
+/// Changes the password of the signed-in person from `now` to `next`, 8 characters or more.
+pub fn Cmds.change_password<Msg>(mut c: Cmds<Msg>, now: str, next: str, move then: Msg) {
+    c.queue("data", "password", std.json.encode(PersonAsk { password: now.clone(), next: next.clone() }), "", .Some(move then))
+}
+
+/// Asks a service declared in `app.data()`: a GET of `path` when `body` is empty, else a POST.
+pub fn Cmds.call<Msg>(mut c: Cmds<Msg>, service: str, path: str, body: str, move then: Msg) {
+    c.queue("data", "call", std.json.encode(CallAsk { service: service.clone(), path: path.clone(), body: body.clone() }), "", .Some(move then))
+}
+
+/// Emails a code to someone who forgot their password. It answers 200 whether or not there is such an account.
+pub fn Cmds.forgot_password<Msg>(mut c: Cmds<Msg>, email: str, move then: Msg) {
+    c.queue("data", "forgot", std.json.encode(PersonAsk { email: email.clone() }), "", .Some(move then))
+}
+
+/// Sets a new password with the code from that email and signs in. The answer is a [[User]].
+pub fn Cmds.reset_password<Msg>(mut c: Cmds<Msg>, email: str, code: str, next: str, move then: Msg) {
+    c.queue("data", "reset", std.json.encode(PersonAsk { email: email.clone(), password: code.clone(), next: next.clone() }), "", .Some(move then))
+}
+
+/// Confirms the signed-in person's address with the code they got by email. The answer is a [[User]].
+pub fn Cmds.confirm_email<Msg>(mut c: Cmds<Msg>, code: str, move then: Msg) {
+    c.queue("data", "confirm", std.json.encode(PersonAsk { password: code.clone() }), "", .Some(move then))
+}
+
+/// Emails the signed-in person another code, which replaces the one before.
+pub fn Cmds.new_code<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("data", "new-code", "", "", .Some(move then)) }
+
+/// Opens Stripe's checkout for `quantity` of a price declared in `app.data()`. `note` is kept with the
+/// order, such as the id of a booking. After paying, the browser comes back to the page `back`.
+/// `then` arrives only to say why it did not open, or just before the browser leaves.
+pub fn Cmds.buy<Msg>(mut c: Cmds<Msg>, price: str, quantity: u64, note: str, back: str, move then: Msg) {
+    c.queue("buy", std.json.encode(BuyAsk { price: price.clone(), quantity, note: note.clone(), back: back.clone() }), "", "", .Some(move then))
+}
+
+/// What the signed-in person bought, newest first, as a JSON list of [[Order]].
+pub fn Cmds.orders<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("data", "orders", "", "", .Some(move then)) }

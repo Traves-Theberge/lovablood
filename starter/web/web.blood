@@ -21,7 +21,8 @@ pub fn Session.redraw(mut s: Session) {
 }
 
 /// Handles one event: 0 is a click, 1 is new text in a field, 2 is the answer to a command,
-/// 3 is the address of the page that opened, 4 is a watched table that changed.
+/// 3 is the address of the page that opened, 4 is a watched table that changed, 5 is an event
+/// on a canvas (JSON text: see `vein.CanvasEvent`).
 pub fn Session.event(mut s: Session, kind: u32, ix: u64, status: u64, text: str) -> bool {
     let msg: Option<app.Msg> = match kind {
         0 => s.view.clicks.get_cloned(ix)
@@ -36,6 +37,11 @@ pub fn Session.event(mut s: Session, kind: u32, ix: u64, status: u64, text: str)
             let at = s.cmds.watched.get_cloned(ix) ?? return false
             s.cmds.reply = vein.Reply { status, body: text.clone() }
             .Some(at.1.clone())
+        }
+        5 => {
+            let v = vein.View.canvas_asking<app.Msg>(ix, text)
+            app.draw(s.model, mut v)
+            std.mem.replace(mut v.found, .None)
         }
         _ => .None
     }

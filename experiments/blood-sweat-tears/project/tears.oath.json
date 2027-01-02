@@ -1,0 +1,10 @@
+{
+  "assumptions": ["amounts are whole cents"],
+  "packages": ["app"],
+  "requirements": [
+    { "id": "every-small-bill", "test": "every bill up to 30 dollars, with each tip, for 1 to 7 people" },
+    { "id": "tip-rounding", "test": "the tip is rounded to the nearest cent" },
+    { "id": "bill-covered", "test": "a share is rounded up, so the bill is covered" },
+    { "id": "own-test-kept", "test": "the shares always cover the bill and the tip" }
+  ]
+}

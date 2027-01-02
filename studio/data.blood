@@ -310,7 +310,11 @@ pub fn on_data(mut m: Model, move msg: DataMsg, mut cmds: vein.Cmds<Msg>) {
             else if what == "jobs" { m.vault.jobs = std.json.decode<Vec<JobInfo>>(body) ?? [] }
             else if what == "orders" { m.vault.orders = std.json.decode<Vec<vein.Order>>(body) ?? [] }
             else if what == "secrets" { m.vault.secrets = std.json.decode<Vec<SecretInfo>>(body) ?? [] }
-            else if what == "rows:${m.vault.table}" { m.vault.rows = read_rows(body) }
+            else if what == "rows:${m.vault.table}" {
+                m.vault.rows = read_rows(body)
+                // The last rows of a page can be gone. Then the page before it is shown, with the rows counted again.
+                if m.vault.rows.len() == 0 && m.vault.skip > 0 { m.vault.skip -= std.num.min(m.vault.skip, PAGE); look(mut m, mut cmds) }
+            }
         }
         .Table(name) => {
             // Rows that are going in go where the screen says.
@@ -510,7 +514,9 @@ priv fn row_form(r: Row, mut v: vein.View<Msg>) {
         for i in 0..r.cells.len() {
             let c = r.cells[i]
             v.text("span", "l-${c.key}", "label", c.key)
-            v.field("f-${c.key}", "", "text", c.key, c.text, { move s => .Data(.Cell(i, s)) })
+            // A field of one line drops the line breaks of a text.
+            if c.words || c.kind == "text" { v.area("f-${c.key}", "", c.key, c.text, { move s => .Data(.Cell(i, s)) }) }
+            else { v.field("f-${c.key}", "", "text", c.key, c.text, { move s => .Data(.Cell(i, s)) }) }
         }
         v.el("div", "form-end", "row") { mut v =>
             v.button("cancel", "quiet", "Cancel", .Data(.Close))

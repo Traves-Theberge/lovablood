@@ -1,0 +1,9 @@
+/// What an app keeps on a server: rows, people, files, and calls that need a secret.
+Package {
+    name: "heart"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "vein" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

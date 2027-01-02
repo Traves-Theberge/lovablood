@@ -55,7 +55,36 @@ try {
   for (const k of ['one', 'two']) { await el(k).focus(); assert.equal(await sends(() => key('Enter')), 'ready', `Enter in "${k}"`) }
   console.log('ok  only Enter sends a form, from each of its fields, and a button without a message never does')
 
+  // From its second keydown on, a key that is held down says that it repeats.
+  const hold = async () => { for (let i = 0; i < 4; i++) await page.keyboard.down('Enter'); await page.keyboard.up('Enter') }
+  const shiftHold = async () => { await page.keyboard.down('Shift'); await hold(); await page.keyboard.up('Shift') }
+  const lines = async () => (await el('lines').inputValue()).split('\n').length
+  await el('one').focus()
+  assert.equal(await sends(hold), 'ready', 'Enter held in a field')
+  await el('lines').focus()
+  assert.equal(await sends(hold), 'unready', 'Enter held in a box with more lines')
+  assert.equal(await lines(), 1, 'a held Enter that sends also starts lines')
+  assert.equal(await sends(shiftHold), '', 'Shift+Enter held in a box with more lines')
+  assert.equal(await lines(), 5, 'a held Shift+Enter starts no more lines')
+  await el('lines').fill('kept')
+  // The browser itself sends a form of one field, also with Shift.
+  await el('only').focus()
+  assert.equal(await sends(shiftHold), 'single', 'Shift+Enter held in the only field of a form')
+  console.log('ok  a key that is held down sends a form once at most, and Shift+Enter still repeats new lines')
+
   for (const k of ['line', 'lines']) { await el(k).focus(); assert.equal(await sends(() => key('Enter')), 'unready') }
+  // The keyboard on a phone's screen has no Shift+Enter.
+  const phone = await (await browser.newContext({ viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true })).newPage()
+  phone.setDefaultTimeout(15000); listen(phone)
+  await phone.goto(at + project.preview)
+  const on = k => phone.locator(`[data-key="${k}"]`).last(), heard = () => on('sent').textContent()
+  const before = await heard()
+  await on('lines').fill('first'); await on('lines').press('End'); await on('lines').press('Enter'); await phone.keyboard.type('second')
+  assert.equal(await on('lines').inputValue(), 'first\nsecond'); assert.equal(await heard(), before, 'Enter in a text area sent the form on a phone')
+  await on('line').press('Enter')
+  await until(async () => await heard() !== before, 'Enter in a field of one line sends the form on a phone')
+  await phone.context().close()
+  console.log('ok  on a phone Enter adds a line to a text area, and still sends a field of one line')
   for (const k of OFF) for (const how of ['Enter', 'Space', 'click']) {
     await el(k).focus()
     assert.equal(await sends(() => how === 'click' ? el(k).click() : key(how)), k, `${how} on "${k}"`)

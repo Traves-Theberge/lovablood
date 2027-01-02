@@ -1,0 +1,336 @@
+/// Serves the app from the folder that holds `public`, or from the project's own folder after `./build.sh`.
+///
+/// `./server [PORT]` listens on this computer only, on 127.0.0.1. This experiment has no public mode.
+/// What the app keeps goes into a folder, `data` unless `HEART_DIR` names another, or into the Google
+/// Cloud Storage bucket named by `HEART_BUCKET`.
+/// `./server --check` answers one question for the server itself: the app's own check of a row.
+/// `HEART_SECRETS` holds the app's secrets as JSON, which is `heart.Kept`.
+namespace server
+
+/// A page as the browser will draw it, and what it says about itself.
+struct Drawn { title: str, body: str, about: str, picture: str }
+
+/// `None` when the app has no page at `path`.
+priv fn drawn(path: str) -> Option<Drawn> {
+    let m = app.Model {}
+    let c = vein.Cmds.new<app.Msg>()
+    app.start(mut m, mut c)
+    let title = app.TITLE.clone()
+    if c.moved.get_cloned(0) is .Some(moved) {
+        let name = vein.page_at(c.routes, vein.plain_path(path)) ?? return .None
+        if vein.plain_path(path) != "/" { title = "$name · ${app.TITLE}" }
+        c.visit(path)
+        app.on(mut m, move moved, mut c)
+    } else if path != "/" { return .None }
+    let v = vein.View.new<app.Msg>()
+    app.draw(m, mut v)
+    .Some(Drawn { title, body: v.out.clone(), about: v.about.clone(), picture: v.picture.clone() })
+}
+
+/// The pages with one address each.
+priv fn paths() -> Vec<(str, str)> {
+    let m = app.Model {}
+    let c = vein.Cmds.new<app.Msg>()
+    app.start(mut m, mut c)
+    let out: Vec<(str, str)> = []
+    for p in c.routes { if !p.0.ends_with("*") { out.push((p.0.clone(), p.1.clone())) } }
+    if out.len() == 0 { out.push(("/", app.TITLE.clone())) }
+    out
+}
+
+priv fn safe(s: str) -> str {
+    let out = ""
+    vein.escape_into(mut out, s)
+    out
+}
+
+/// Where the built files can be, from the folder that this is started in. The first is beside the program
+/// in `dist` and in a container, the second is what `./build.sh` fills, seen from the project's own folder.
+const PLACES: Vec<str> = ["public", "dist/public"]
+
+/// The folder with a whole build, or nothing. The browser's part tells, because no app works without it.
+priv fn built() -> Option<str> needs { std.sys.Fs } {
+    for place in PLACES { if std.sys.Fs.exists("$place/app.wasm") ?? false { return .Some(place.clone()) } }
+    .None
+}
+
+/// What a phone's home screen gets: the manifest, and the icons that were drawn. `side` is the size of
+/// the app's own picture for it. With one, nothing is drawn.
+struct Home { manifest: str, side: u64, icons: Vec<(str, Vec<u8>)> }
+
+/// Drawn once, when the server starts. It takes some thousandths of a second. `files` is from [[built]].
+priv fn home(files: str) -> Home needs { std.sys.Fs } {
+    let css = std.sys.Fs.read_text("$files/style.css") catch { _ => "" }
+    let color = heart.main_color(css)
+    let own = std.sys.Fs.read("$files/pictures/${heart.ICON_PICTURE}") catch { _ => [] }
+    let side = heart.icon_side(own.view_of())
+    let icons: Vec<(str, Vec<u8>)> = []
+    if side == 0 { for size in heart.ICON_SIZES { icons.push(("$size.png", heart.draw_icon(app.TITLE, color, size))) } }
+    Home { manifest: heart.manifest(app.TITLE, color, heart.paper_color(css), side), side, icons }
+}
+
+/// `site` is the address without a slash at its end, and `side` is that of [[Home]].
+priv fn page(path: str, site: str, side: u64) -> Option<str> {
+    let d = drawn(path) ?? return .None
+    let data = app.data()
+    let at = "$site${vein.plain_path(path)}"
+    let head = "<title>${safe(d.title)}</title><base href=\"/\"><link rel=\"canonical\" href=\"${safe(at)}\"><meta property=\"og:title\" content=\"${safe(d.title)}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:url\" content=\"${safe(at)}\">"
+    if d.about.len() > 0 { head.push("<meta name=\"description\" content=\"${safe(d.about)}\"><meta property=\"og:description\" content=\"${safe(d.about)}\">") }
+    if d.picture.len() > 0 {
+        let url = if d.picture.starts_with("http") { d.picture.clone() } else if d.picture.starts_with("/") { "$site${d.picture}" } else { "$site/${d.picture}" }
+        head.push("<meta property=\"og:image\" content=\"${safe(url)}\"><meta name=\"twitter:card\" content=\"summary_large_image\">")
+    }
+    if data.hidden { head.push("<meta name=\"robots\" content=\"noindex\">") }
+    // An iPhone asks for its icon by this name, and would name the app after the page that is open.
+    let own = "pictures/${heart.ICON_PICTURE}"
+    let small = if side > 0 { own.clone() } else { "icons/192.png" }
+    let touch = if side > 0 { own.clone() } else { "icons/180.png" }
+    head.push("<link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"icon\" type=\"image/png\" href=\"/$small\"><link rel=\"apple-touch-icon\" href=\"/$touch\"><meta name=\"apple-mobile-web-app-title\" content=\"${safe(app.TITLE)}\">")
+    let count = "${if data.visits { " data-visits" } else { "" }}${if data.jobs.len() > 0 { " data-jobs" } else { "" }}"
+    .Some("<!doctype html><html lang=\"en\" data-title=\"${safe(app.TITLE)}\"$count><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"generator\" content=\"lovablood\">$head<link rel=\"stylesheet\" href=\"/style.css\"></head><body><div id=\"app\">${d.body}</div><script type=\"module\" src=\"/host.js\"></script></body></html>")
+}
+
+priv fn robots(site: str) -> str {
+    if app.data().hidden { "User-agent: *\nDisallow: /\n" } else { "User-agent: *\nAllow: /\nDisallow: /_\nSitemap: $site/sitemap.xml\n" }
+}
+
+/// Which file of the sitemap a query such as `part=2` asks for. One that isn't a number is part 0, which there never is.
+priv fn part_in(query: str) -> Option<u64> {
+    for x in query.split("&") { if x.starts_with("part=") { return .Some(std.num.parse_u64(x[5..x.len()]) ?? 0) } }
+    .None
+}
+
+/// What the app declared. A page for each row needs an address that is one of the app's pages.
+priv fn declared() -> vein.Data {
+    let m = app.Model {}
+    let c = vein.Cmds.new<app.Msg>()
+    app.start(mut m, mut c)
+    let data = app.data()
+    data.row_pages.retain({ x => c.routes.any({ p => p.0 == x.path }) })
+    data
+}
+
+/// The same in plain words, for AI assistants that look for it: llmstxt.org.
+priv fn for_assistants(site: str) -> str {
+    let out = "# ${app.TITLE}\n"
+    if drawn("/") is .Some(d) { if d.about.len() > 0 { out.push("\n> ${d.about}\n") } }
+    out.push("\n## Pages\n\n")
+    for p in paths() {
+        let about = if drawn(p.0) is .Some(d) { d.about } else { "" }
+        out.push("- [${p.1}]($site${p.0})${if about.len() > 0 { ": $about" } else { "" }}\n")
+    }
+    out
+}
+
+priv fn asset(files: str, path: str, kind: str) -> http.Response needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$files/$path") catch { _ => return http.Response.text(404, "missing $files/$path") }
+    http.Response.bytes(200, move bytes).with_content_type(kind)
+}
+
+/// What a picture of the app is by its ending, or nothing when `name` can't be one. SVG can hold
+/// scripts, so it isn't here.
+priv fn picture_kind(name: str) -> Option<str> {
+    let b = std.bytes.of_str(name)
+    if name.starts_with(".") || name.contains("..") { return .None }
+    for i in 0..b.len() { if !(std.text.is_ascii_alnum(b[i]) || b[i] == '-' || b[i] == '.') { return .None } }
+    let low = name.lower()
+    if low.ends_with(".png") { .Some("image/png") }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { .Some("image/jpeg") }
+    else if low.ends_with(".gif") { .Some("image/gif") }
+    else if low.ends_with(".webp") { .Some("image/webp") }
+    else { .None }
+}
+
+/// A file of `app/pictures`, or nothing: the app may have a page of its own below `/pictures/`.
+priv fn picture(files: str, name: str) -> Option<http.Response> needs { std.sys.Fs } {
+    let kind = picture_kind(name) ?? return .None
+    let bytes = std.sys.Fs.read("$files/pictures/$name") catch { _ => return .None }
+    .Some(http.Response.bytes(200, move bytes).with_content_type(kind).with_header("x-content-type-options", "nosniff").with_header("cache-control", "public, max-age=600"))
+}
+
+/// A drawn icon, or nothing: the app may have a page of its own below `/icons/`.
+priv fn icon(name: str, all: Vec<(str, Vec<u8>)>) -> Option<http.Response> {
+    for i in all { if i.0 == name { return .Some(http.Response.bytes(200, i.1.clone()).with_content_type("image/png").with_header("x-content-type-options", "nosniff").with_header("cache-control", "public, max-age=600")) } }
+    .None
+}
+
+priv fn page_or_nothing(req: http.Request, site: str, side: u64) -> http.Response {
+    match page(std.text.from_utf8_lossy(req.path()), site, side) {
+        .Some(text) => http.Response.html(200, html.Html.raw_trusted(text))
+        .None => http.Response.text(404, "Not found.")
+    }
+}
+
+/// It can need the data, so a worker answers it.
+const SITEMAP: u32 = 5
+
+
+// Every address needs a number of its own, also beside those in heart/serve.blood.
+const MANIFEST: u32 = 9009
+const ICON: u32 = 9010
+
+layer Site(public: bool, files: str, home: Home): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/app.wasm", 1)?
+        b.add(.Get, "/host.js", 2)?
+        b.add(.Get, "/style.css", 3)?
+        b.add(.Get, "/robots.txt", 4)?
+        b.add_with_plan(.Get, "/sitemap.xml", SITEMAP, .Worker {})?
+        b.add(.Get, "/llms.txt", 6)?
+        b.add(.Get, "/pictures/{file}", 7)?
+        b.add(.Get, "/manifest.webmanifest", MANIFEST)?
+        b.add(.Get, "/icons/{file}", ICON)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let site = "${if public { "https" } else { "http" }}://${req.header("host") ?? "localhost"}"
+        if http.unmatched_response(req) is .Some(answer) {
+            // Any other address may be a page of the app.
+            if req.match_status == 404 && (req.method() is .Get) { if page(std.text.from_utf8_lossy(req.path()), site, home.side) is .Some(text) { return http.Response.html(200, html.Html.raw_trusted(text)) } }
+            return answer
+        }
+        match req.route_id {
+            0 => http.Response.html(200, html.Html.raw_trusted(page("/", site, home.side) ?? ""))
+            1 => asset(files, "app.wasm", "application/wasm")
+            2 => asset(files, "host.js", "text/javascript")
+            4 => http.Response.text(200, robots(site))
+            6 => if app.data().hidden { http.Response.text(404, "") } else { http.Response.text(200, for_assistants(site)) }
+            7 => picture(files, req.param(0) ?? "") ?? page_or_nothing(req, site, home.side)
+            MANIFEST => http.Response.text(200, home.manifest.clone()).with_content_type("application/manifest+json").with_header("x-content-type-options", "nosniff")
+            ICON => icon(req.param(0) ?? "", home.icons) ?? page_or_nothing(req, site, home.side)
+            _ => asset(files, "style.css", "text/css")
+        }
+    }
+}
+
+/// Answers for the data and the sitemap. The session is in a cookie that scripts can't read and other sites can't use.
+layer Desk(db: std.sync.Shared<std.sync.Mutex<heart.State>>, kept: heart.Kept, public: bool): http.WorkerHandler
+    needs { heart.Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // First, because strangers can send anything there, and as often as they like.
+        if req.route_id == heart.EVENT { return .Reply(heart.response(heart.hear(db, heart.Rules { data: vein.Data {}, pay: kept.pay.clone(), public: true }, req.header("stripe-signature") ?? "", req.body_bytes().to_vec()))) }
+        let site = "${if public { "https" } else { "http" }}://${req.header("host") ?? "localhost"}"
+        let fixed: Vec<str> = []
+        for p in paths() { fixed.push(p.0.clone()) }
+        let rules = heart.Rules { data: declared(), secrets: kept.secrets.clone(), salt: kept.key.clone(), mail: kept.mail.clone(), pay: kept.pay.clone(), public: true, title: app.TITLE.clone(), site, pages: fixed, check: check_with(app.data()) }
+        if req.route_id == SITEMAP {
+            let r = heart.sitemap(db, rules, part_in(std.text.from_utf8_lossy(req.query())))
+            return .Reply(http.Response.bytes(r.status.to_u16(), r.body.clone()).with_content_type(r.kind))
+        }
+        let seen = (req.header("x-forwarded-for") ?? "").split(",")
+        // The last address is the one that the platform's own front door added.
+        let from = if public { seen[seen.len() - 1].trim() } else { "this computer" }
+        let key = req.header("x-manage-key") ?? ""
+        let owner = kept.key.len() >= 32 && std.crypto.ct_eq(std.bytes.of_str(key), std.bytes.of_str(kept.key))
+        let r = match heart.want_of(req, 0, cookie(req.header("cookie") ?? ""), from) {
+            .Data(a) => heart.answer(db, rules, a, [])
+            .Upload(a) => heart.answer(db, rules, a, req.body_bytes().to_vec())
+            .Manage(text) => if owner { heart.manage(db, rules, text) } else { heart.refuse(403, "That key isn't valid.") }
+            .Piece(name) => if owner { heart.keep_piece(name, req.body_bytes().to_vec()) } else { heart.refuse(403, "That key isn't valid.") }
+            .Preflight | .Wrong => heart.refuse(403, "forbidden")
+        }
+        let out = heart.response(r)
+        let .Some(s) = r.session else { return .Reply(out) }
+        let secure = if public { "; Secure" } else { "" }
+        .Reply(out.with_header("set-cookie", "session=$s; Path=/; HttpOnly; SameSite=Lax; Max-Age=${if s.len() > 0 { 2_592_000u64 } else { 0u64 }}$secure"))
+    }
+}
+
+/// The server's own clock, for the jobs that the app declares.
+layer Rounds(db: std.sync.Shared<std.sync.Mutex<heart.State>>, kept: heart.Kept): heart.Chores
+    needs { heart.Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    fn look_round() {
+        let rules = heart.Rules { data: app.data(), mail: kept.mail.clone(), public: true, title: app.TITLE.clone() }
+        // What can't be reached now is asked for again at the next round.
+        heart.do_due(db, rules, false) catch { heart.Down { .. } => () }
+    }
+}
+
+/// The command for the app's own check, which is this program. Nothing when no table has one.
+priv fn check_with(d: vein.Data) -> Vec<str> needs { std.sys.Process } {
+    if !d.tables.any({ t => !(t.check is .Nobody) }) { return [] }
+    heart.check_command(std.sys.Process.self_path() catch { _ => return [] })
+}
+
+priv fn cookie(header: str) -> str {
+    for part in header.split(";") { if part.trim().starts_with("session=") { return part.trim()[8..part.trim().len()].clone() } }
+    ""
+}
+
+/// Prints letters instead of sending them. A real app puts them in a queue here.
+layer Letters: oath.Mailer needs { std.sys.Stdio } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        std.sys.Stdio.eprintln("--- to ${mail.to}: ${mail.subject()}\n${mail.text()}---")
+    }
+}
+
+priv fn run(port: u64) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, heart.Bucket, std.Log, crypto.Crypto, tls.Tls }
+{
+    let given = std.sys.Env.var("HEART_SECRETS") ?? "{}"
+    let kept = std.json.decode<heart.Kept>(given) catch { _ => { std.sys.Stdio.eprintln("HEART_SECRETS isn't valid JSON"); return 1 } }
+    let db = heart.new_store()
+    defer std.sync.Shared.release_mutex(move db)
+    let found = built()
+    // It serves on: the pages, the data and the jobs work without these files, and a container that starts today still does.
+    if found is .None { std.sys.Stdio.eprintln("The app isn't built here, so its pages have no style and nothing in them works. Run ./build.sh first, then start this again.") }
+    let files = found ?? "public"
+    let dir = std.sys.Env.var("HEART_DIR") ?? "data"
+    let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    let oath_db = "$dir/oath.db"
+    let config = oath.Config { origin: "http://localhost:$port" }
+    std.sys.Stdio.eprintln("Running at http://localhost:$port")
+    let ended = try {
+        provide { sql.sqlite.Open(oath_db, sql.sqlite.OpenOptions {}), oath.sql.Sql } {
+            let prepared = try { let _ = oath.migrate()?; true } catch { _ => false }
+            if !prepared {
+                std.sys.Stdio.eprintln("Blood Oath could not prepare its database at $oath_db")
+                false
+            } else {
+                provide {
+                    Site(false, files, home(files)), heart.WithData, Desk(db, kept, false), Rounds(db, kept)
+                    log.Stderr(log.Stderr.Config {}), Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None
+                } {
+                    provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+                        let options = oath.http.Options { http: http.ServeOptions { addr: http.LOOPBACK } }
+                        try {
+                            oath.http.serve_with(port.to_u16(), options)?
+                            true
+                        } catch { _ => false }
+                    }
+                }
+            }
+        }
+    } catch { _ => false }
+    if !ended { std.sys.Stdio.eprintln("could not start on port $port") }
+    if ended { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let args = std.os.args()
+        let first = if args.len() > 0 { args[0].clone() } else { "" }
+        if first == "--check" {
+            let ask = std.sys.Stdio.read_all_bytes(heart.CHECK_ASK) catch { _ => return 1 }
+            std.sys.Stdio.write_out(app.data().decided(std.text.from_utf8_lossy(ask.view_of()))) catch { _ => return 1 }
+            return 0
+        }
+        if first == "--public" {
+            std.sys.Stdio.eprintln("This experiment listens on localhost only; --public is not supported.")
+            return 1
+        }
+        let port = std.num.parse_u64(first) ?? 8080
+        let bucket = std.sys.Env.var("HEART_BUCKET") ?? ""
+        if bucket.len() > 0 {
+            // The two addresses are Google's, unless a test stands in for it.
+            let api = std.sys.Env.var("HEART_GOOGLE") ?? "https://storage.googleapis.com"
+            let meta = std.sys.Env.var("HEART_GOOGLE_META") ?? "http://metadata.google.internal"
+            provide { heart.GoogleBucket(bucket, api, meta) } { run(port) }
+        } else {
+            provide { heart.Folder(std.sys.Env.var("HEART_DIR") ?? "data") } { run(port) }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+/// HTTPS through curl, because Blood's own TLS is unaudited. Everything that may hold a secret
+/// reaches curl on its standard input, so it is in no argument list.
+namespace heart
+
+pub struct Answer { pub status: u64 = 0, pub kind: str = "", pub body: Vec<u8> = [] }
+
+/// One quoted value for curl's `-K` syntax. A value can't end its own line.
+priv fn quoted(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    out.push_byte('"')
+    for i in 0..b.len() {
+        if b[i] < 32 || b[i] == 127 { continue }
+        if b[i] == '"' || b[i] == '\\' { out.push_byte('\\') }
+        out.push_byte(b[i])
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// A new folder that only this user can open, for what a request sends and gets. Rows can be in it, and others
+/// may use this computer too. Whoever asked for it removes it.
+pub fn closed_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = "/tmp/heart-${random_hex(12) catch { Down { .. } => fail std.sys.io(.Denied, "random numbers") }}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// One request. The status is 0 when there was no answer. Redirects are not followed: a secret goes
+/// to the address it was meant for and nowhere else. An answer of more than `most` bytes counts as none.
+pub fn curl(method: str, url: str, headers: Vec<str>, body: Option<Vec<u8>>, seconds: u64, most: u64 = 20_000_000) -> Answer
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+{
+    let config = "request = ${quoted(method)}\nurl = ${quoted(url)}\n"
+    for h in headers { config.push("header = ${quoted(h)}\n") }
+    try {
+        let folder = closed_folder()?
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let scratch = "$folder/request"
+        if body is .Some(bytes) {
+            std.sys.Fs.write("$scratch.in", bytes)?
+            config.push("data-binary = \"@$scratch.in\"\n")
+        }
+        let cmd = std.sys.argv_command(["curl", "-sS", "--globoff", "--max-time", "$seconds", "--max-filesize", "$most", "--proto", if url.starts_with("https:") { "=https" } else { "=http" }, "-o", "$scratch.out", "-w", "%{http_code} %{content_type}", "-K", "-"])
+        std.sys.timeout(mut cmd, (seconds + 5) * 1_000_000_000)
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let sent = try { c.write_all(config)?; true } catch { std.sys.IoError { .. } => false }
+        let o = std.sys.IoChild.close(move c)?
+        if !sent || !(o.status == std.sys.Exit.Code { code: 0 }) { return Answer {} }
+        let said = o.stdout.trim().splitn(" ", 2)
+        let bytes = if std.sys.Fs.exists("$scratch.out")? { std.sys.Fs.read("$scratch.out")? } else { [] }
+        Answer { status: std.num.parse_u64(said[0]) ?? 0, kind: if said.len() > 1 { said[1].clone() } else { "" }, body: move bytes }
+    } catch { std.sys.IoError { .. } => Answer {} }
+}

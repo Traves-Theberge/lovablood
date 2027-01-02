@@ -1,0 +1,88 @@
+/// Who may open an uploaded file. With `files: .Rows` a file belongs to the rows that hold it: whoever may
+/// read one of them may open it, and nobody else. A file that no row holds stays closed to everyone.
+///
+/// Whoever writes an id into a row of their own must not get in that way. So a row takes a file only from
+/// the person who uploaded it, which [[strange_file]] checks at every change that a browser asks for.
+namespace heart
+
+/// Files are named by this many hex digits. A row's own id is shorter.
+const FILE_ID: u64 = 32
+
+/// The ids in a row's fields that can be a file's, alone or in an address such as `_files/ID`.
+pub fn ids_in(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(body)
+    let start: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && (std.text.is_ascii_digit(b[i]) || (b[i] >= 'a' && b[i] <= 'f')) { continue }
+        if i - start == FILE_ID {
+            let id = body[start..i].clone()
+            if !out.contains(id) { out.push(id) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+pub fn has_file(r: Row, id: str) -> bool { r.body.contains(id) && ids_in(r.body).contains(id) }
+
+/// The declared tables with a row that holds the file and that `who` may read, as far as the rule goes.
+/// Whether a table is paid for is asked afterwards, because that can take a while.
+priv fn tables_with(s: State, rules: Rules, who: vein.User, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in rules.data.tables { if s.any_row(t.name, { r => may_read(t.rule, who, r) && has_file(r, id) }) { out.push(t.name.clone()) } }
+    out
+}
+
+/// Whether a row of any table holds the file, also of one that the app no longer declares.
+priv fn is_held(s: State, id: str) -> bool { s.shelves.any({ x => !x.name.starts_with("_") && x.rows.any({ r => has_file(r, id) }) }) }
+
+/// Whether `body` brings a file into a row that `who` may not put there. `old` is what the row held before.
+/// A file from someone who wasn't signed in has no owner, so the first row that takes it gets it. An admin
+/// may pass on what an admin can open.
+pub fn strange_file(s: State, rules: Rules, who: vein.User, old: str, body: str) -> bool {
+    if rules.data.files != .Rows { return false }
+    let before = ids_in(old)
+    for id in ids_in(body) {
+        if before.contains(id) { continue }
+        let .Some(f) = s.row("_files", id) else { continue }
+        let theirs = if f.owner.len() > 0 { f.owner == who.id } else { !is_held(s, id) }
+        if !theirs && !(who.admin && tables_with(s, rules, who, id).len() > 0) { return true }
+    }
+    false
+}
+
+/// Why `who` may not open the file, or `.None` when they may. Someone who isn't signed in hears the same
+/// whether the file exists or not, and so does someone who may not read its rows.
+priv fn closed(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, id: str) -> Option<Reply> needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let why = if who.id.len() == 0 && rules.data.accounts != .Off { refuse(401, "Sign in first.") } else { refuse(404, "There is no such file.") }
+    let tables = look(db, { s => tables_with(s, rules, who, id) })?
+    // The free ones first: one is enough, and then nobody has to ask Stripe.
+    for t in rules.data.tables { if t.paid.len() == 0 && tables.contains(t.name) { return .None } }
+    for t in tables {
+        let .Some(no) = unpaid(db, rules, who, t)? else { return .None }
+        why = no.clone()
+    }
+    .Some(why)
+}
+
+/// Answers with a file. `seen` is what the browser says it still has, and counts only for someone who may
+/// open the file now. A file never changes, so its id also names its content.
+pub fn stored(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, id: str, seen: str) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let follows = rules.data.files == .Rows
+    if follows { if closed(db, rules, who, id)? is .Some(why) { return why.clone() } }
+    let row = look(db, { s => s.row("_files", id) })?
+    let .Some(r) = row else { return refuse(404, "There is no such file.") }
+    let about = std.json.decode<About>(r.body) catch { _ => return refuse(404, "There is no such file.") }
+    let mark = if follows { "\"$id\"" } else { "" }
+    if follows && seen.contains(mark) { return Reply { status: 304, mark } }
+    match Bucket.get("files/$id") {
+        .Found { bytes } => {
+            let k = about.kind.clone()
+            let harmless = (k.starts_with("image/") && k != "image/svg+xml") || k.starts_with("video/") || k.starts_with("audio/")
+            Reply { kind: k, body: bytes.clone(), download: if harmless { "" } else { about.name.clone() }, mark }
+        }
+        .Nothing => refuse(404, "There is no such file.")
+        .Lost => fail Down {}
+    }
+}

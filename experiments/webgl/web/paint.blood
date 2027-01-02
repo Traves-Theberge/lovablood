@@ -1,0 +1,12 @@
+/// The browser-only bridge between the experiment's scene and `vein/host.js`. The build copies
+/// this file into the staged `web/` package. `vein/host.js` calls `vein_paint` after each step if
+/// the module exports it; apps without 3D never have this file or the export.
+namespace web
+
+@export("vein_paint")
+pub fn vein_paint(h: u64) -> bool needs { webgl.WebGl } {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return false }
+    defer { std.hot.box_put<Session>(h, move s) }
+    app.render(mut s.model)
+    true
+}

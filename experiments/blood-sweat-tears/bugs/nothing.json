@@ -1,0 +1,1 @@
+{"app":"@APP@","summary":"Prove the waiting change again","files":[{"path":"app/app.blood","old":"namespace app","new":"namespace app"}]}

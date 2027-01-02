@@ -488,7 +488,10 @@ priv fn preview_picture(req: http.Request, gate: Gate) -> http.Response needs { 
 /// The latest version as a project that builds without Lovablood.
 priv fn export(dir: str, id: str) -> http.Response needs { std.sys.Fs, std.sys.Process } {
     let to = own(dir, "export.tar.gz")
-    if !git(dir, ["archive", "--format=tar.gz", "--prefix=$id/", "-o", to.clone(), "HEAD"]).ok { return refuse("The export failed.") }
+    // The name isn't in git, so it goes along in a file of its own, for when the project is opened again.
+    let name = own(dir, "lovablood.json")
+    std.sys.write_text(name.clone(), std.json.encode(Info { name: info_of(dir).name })) catch { std.sys.IoError { .. } => return refuse("The export failed.") }
+    if !git(dir, ["archive", "--format=tar.gz", "--prefix=$id/", "--add-file=$name", "-o", to.clone(), "HEAD"]).ok { return refuse("The export failed.") }
     let bytes = std.sys.Fs.read(to) catch { _ => return refuse("The export failed.") }
     http.Response.bytes(200, move bytes).with_content_type("application/gzip").with_header("content-disposition", "attachment; filename=\"$id.tar.gz\"")
 }

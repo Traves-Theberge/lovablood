@@ -3,14 +3,249 @@
 const enc = new TextEncoder(), dec = new TextDecoder()
 const base = new URL('.', import.meta.url)
 const root = document.getElementById('app')
+// A canvas has no CSS size of its own, so its drawing buffer would feed back into the layout and grow.
+// The rule is first and has zero specificity, so any rule in the app's CSS overrides it.
+document.head.prepend(Object.assign(document.createElement('style'), { textContent: ':where(canvas[data-canvas]) { display: block; width: 100%; aspect-ratio: 16 / 10; }' }))
 const memory = new Map()
 // The server drew the page, so it can be pressed before the app below is here. Such a press waits for it, once for each button.
 // Links and forms are left alone: the browser has followed or sent them by itself.
 const early = new Set(), wait = e => { const b = e.target.closest?.('button[type=button][data-click]:enabled'); if (b) early.add(b) }
 root.addEventListener('click', wait)
 
-const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL('app.wasm', base)), {})
-const wasm = instance.exports
+let wasm = null
+
+// The WebGL2 half of blood-webgl's host contract (v0.2.0). Handles are host-minted u32 ids, 0 or an
+// unknown handle is a no-op, and every slice or C string reads a fresh view of the current memory.
+// All of it is scene-agnostic; a scene reaches it only through the app's wasm exports.
+function createWebGlHost(gl, memory, options = {}) {
+  const onError = options.onError || ((kind, message) => console.error(`[webgl] ${kind} failed: ${message}`))
+  let nextId = 1
+  const tables = { shader: new Map(), program: new Map(), buffer: new Map(), vao: new Map(), texture: new Map() }
+  const bufOf = () => {
+    const b = typeof memory === 'function' ? memory() : memory.buffer
+    return b instanceof ArrayBuffer ? b : b.buffer
+  }
+  const view = (Ctor, ptr, len) => {
+    const args = [bufOf(), ptr >>> 0]
+    if (len !== undefined) args.push(len >>> 0)
+    return new Ctor(...args)
+  }
+  const decoder = new TextDecoder()
+  function readCStr(ptr) {
+    const bytes = view(Uint8Array, ptr)
+    let end = 0
+    while (bytes[end] !== 0) end++
+    return decoder.decode(bytes.subarray(0, end))
+  }
+  function mint(kind, object) {
+    const table = tables[kind]
+    if (!table) throw new Error(`unknown handle kind: ${kind}`)
+    const id = nextId++
+    table.set(id, object)
+    return id
+  }
+  const env = {
+    gl_make_shader(kind) {
+      const s = gl.createShader(kind >>> 0)
+      return s ? mint('shader', s) : 0
+    },
+    gl_shader_source(shader, srcPtr) {
+      const s = tables.shader.get(shader >>> 0)
+      if (s) gl.shaderSource(s, readCStr(srcPtr))
+    },
+    gl_compile_shader(shader) {
+      const s = tables.shader.get(shader >>> 0)
+      if (!s) return 0
+      gl.compileShader(s)
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        onError('shader', gl.getShaderInfoLog(s) || '')
+        return 0
+      }
+      return 1
+    },
+    gl_make_program() {
+      const p = gl.createProgram()
+      return p ? mint('program', p) : 0
+    },
+    gl_attach_shader(prog, shader) {
+      const p = tables.program.get(prog >>> 0)
+      const s = tables.shader.get(shader >>> 0)
+      if (p && s) gl.attachShader(p, s)
+    },
+    gl_link_program(prog) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return 0
+      gl.linkProgram(p)
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        onError('program', gl.getProgramInfoLog(p) || '')
+        return 0
+      }
+      return 1
+    },
+    gl_use_program(prog) {
+      gl.useProgram(tables.program.get(prog >>> 0) || null)
+    },
+    gl_make_buffer() {
+      const b = gl.createBuffer()
+      return b ? mint('buffer', b) : 0
+    },
+    gl_bind_buffer(kind, buffer) {
+      gl.bindBuffer(kind >>> 0, tables.buffer.get(buffer >>> 0) || null)
+    },
+    gl_buffer_data_f32(kind, ptr, len) {
+      gl.bufferData(kind >>> 0, view(Float32Array, ptr, len), gl.STATIC_DRAW)
+    },
+    gl_buffer_data_u16(kind, ptr, len) {
+      gl.bufferData(kind >>> 0, view(Uint16Array, ptr, len), gl.STATIC_DRAW)
+    },
+    gl_buffer_data_u32(kind, ptr, len) {
+      gl.bufferData(kind >>> 0, view(Uint32Array, ptr, len), gl.STATIC_DRAW)
+    },
+    gl_make_vertex_array() {
+      const v = gl.createVertexArray()
+      return v ? mint('vao', v) : 0
+    },
+    gl_bind_vertex_array(vao) {
+      gl.bindVertexArray(tables.vao.get(vao >>> 0) || null)
+    },
+    gl_enable_attrib(index) {
+      gl.enableVertexAttribArray(index >>> 0)
+    },
+    gl_attrib_pointer(index, size, stride, offset) {
+      gl.vertexAttribPointer(index >>> 0, size >>> 0, gl.FLOAT, false, stride >>> 0, offset >>> 0)
+    },
+    gl_attrib_pointer_int(index, size, stride, offset) {
+      gl.vertexAttribIPointer(index >>> 0, size >>> 0, gl.UNSIGNED_INT, stride >>> 0, offset >>> 0)
+    },
+    gl_viewport(w, h) {
+      gl.viewport(0, 0, w >>> 0, h >>> 0)
+    },
+    gl_clear(r, g, b, a) {
+      gl.clearColor(r, g, b, a)
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+    },
+    gl_draw_elements(count, kind, offset) {
+      gl.drawElements(kind >>> 0, count >>> 0, gl.UNSIGNED_INT, offset >>> 0)
+    },
+    gl_draw_arrays(kind, first, count) {
+      gl.drawArrays(kind >>> 0, first >>> 0, count >>> 0)
+    },
+    gl_uniform_matrix4fv(prog, namePtr, ptr, len) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniformMatrix4fv(gl.getUniformLocation(p, readCStr(namePtr)), false, view(Float32Array, ptr, len))
+    },
+    gl_uniform_4f(prog, namePtr, x, y, z, w) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform4f(gl.getUniformLocation(p, readCStr(namePtr)), x, y, z, w)
+    },
+    gl_uniform_4fv(prog, namePtr, ptr, len) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform4fv(gl.getUniformLocation(p, readCStr(namePtr)), view(Float32Array, ptr, len))
+    },
+    gl_uniform_3f(prog, namePtr, x, y, z) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform3f(gl.getUniformLocation(p, readCStr(namePtr)), x, y, z)
+    },
+    gl_uniform_2f(prog, namePtr, x, y) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform2f(gl.getUniformLocation(p, readCStr(namePtr)), x, y)
+    },
+    gl_uniform_1f(prog, namePtr, x) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform1f(gl.getUniformLocation(p, readCStr(namePtr)), x)
+    },
+    gl_uniform_1i(prog, namePtr, x) {
+      const p = tables.program.get(prog >>> 0)
+      if (!p) return
+      gl.uniform1i(gl.getUniformLocation(p, readCStr(namePtr)), x | 0)
+    },
+    gl_active_texture(unit) {
+      gl.activeTexture(unit >>> 0)
+    },
+    gl_bind_texture(target, texture) {
+      gl.bindTexture(target >>> 0, tables.texture.get(texture >>> 0) || null)
+    },
+    gl_enable_depth() {
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthFunc(gl.LEQUAL)
+    },
+    gl_enable_cull() {
+      gl.enable(gl.CULL_FACE)
+    },
+    gl_disable_cull() {
+      gl.disable(gl.CULL_FACE)
+    },
+    gl_enable_blend() {
+      gl.enable(gl.BLEND)
+    },
+    gl_disable_blend() {
+      gl.disable(gl.BLEND)
+    },
+    gl_blend_func(src, dst) {
+      gl.blendFunc(src >>> 0, dst >>> 0)
+    },
+    gl_depth_mask(flag) {
+      gl.depthMask(!!flag)
+    },
+  }
+  return { env, mint }
+}
+
+function readMemCString(ptr) {
+  const bytes = new Uint8Array(wasm.memory.buffer, ptr >>> 0)
+  let end = 0
+  while (bytes[end] !== 0) end++
+  return dec.decode(bytes.subarray(0, end))
+}
+
+// One context per canvas, kept for the life of the page, so a redraw never loses it.
+const glContexts = new Map()
+let liveGl = null
+function webGlContext(canvas) {
+  let state = glContexts.get(canvas)
+  if (state) return state.lost ? null : state
+  let gl = null
+  try { gl = canvas.getContext('webgl2', { antialias: true, alpha: false }) } catch { gl = null }
+  if (!gl) return null
+  const host = createWebGlHost(gl, () => wasm.memory)
+  state = { gl, env: host.env, canvas, lost: false }
+  glContexts.set(canvas, state)
+  canvas.addEventListener('webglcontextlost', () => {
+    // Restoring a lost context can come later. For now the app is told it is gone; this context stays
+    // lost, and showing the canvas again makes a new one and sends `mounted`.
+    if (state.lost) return
+    state.lost = true
+    if (liveGl === state) liveGl = null
+    const seen = canvasSizes.get(canvas)
+    if (seen) seen.state = false
+    if (canvas.isConnected) sendCanvas(canvas, 'unavailable', { reason: 'lost' })
+  })
+  return state
+}
+
+const glImports = {
+  gl_create_context(ptr) {
+    liveGl = null
+    const key = readMemCString(ptr)
+    const canvas = root.querySelector(`canvas[data-key="${CSS.escape(key)}"]`)
+    if (!canvas) return 0
+    const state = webGlContext(canvas)
+    if (!state) return 0
+    liveGl = state
+    return 1
+  },
+}
+for (const name of ['gl_make_shader', 'gl_shader_source', 'gl_compile_shader', 'gl_make_program', 'gl_attach_shader', 'gl_link_program', 'gl_use_program', 'gl_make_buffer', 'gl_bind_buffer', 'gl_buffer_data_f32', 'gl_buffer_data_u16', 'gl_buffer_data_u32', 'gl_make_vertex_array', 'gl_bind_vertex_array', 'gl_enable_attrib', 'gl_attrib_pointer', 'gl_attrib_pointer_int', 'gl_viewport', 'gl_clear', 'gl_draw_elements', 'gl_draw_arrays', 'gl_uniform_matrix4fv', 'gl_uniform_4f', 'gl_uniform_4fv', 'gl_uniform_3f', 'gl_uniform_2f', 'gl_uniform_1f', 'gl_uniform_1i', 'gl_active_texture', 'gl_bind_texture', 'gl_enable_depth', 'gl_enable_cull', 'gl_disable_cull', 'gl_enable_blend', 'gl_disable_blend', 'gl_blend_func', 'gl_depth_mask'])
+  glImports[name] = (...args) => liveGl ? liveGl.env[name](...args) : 0
+
+const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL('app.wasm', base)), { env: glImports })
+wasm = instance.exports
 wasm.__wasm_call_ctors?.()
 const session = wasm.vein_open()
 let dead = false
@@ -54,9 +289,106 @@ function step() {
   const all = JSON.parse(read((p, n) => wasm.vein_cmds(session, p, n)))
   for (const c of all) if (c.op === 'watch') watch(c.a, Number(c.b))
   for (const c of all) run(c)
+  // A canvas that has just appeared is announced before the app paints it, so `mounted` is handled
+  // and its new handles are in place before the first draw.
+  syncCanvases()
+  // A WebGL scene is painted after the HTML is in place. Only modules that export `vein_paint`
+  // (the 3D demo) have a scene to paint; every other app is untouched.
+  if (wasm.vein_paint) wasm.vein_paint(session)
+  queueCanvasSync()
   // What had the focus is gone, such as a button that was pressed. An open window keeps the focus even then.
   if (lost && over.length) focusOn(over.at(-1).node)
 }
+
+// Canvases. The canvas is a keyed element, so morph reuses it and its WebGL context lives on. The
+// host owns its drawing-buffer size and reports mounted/resize/unavailable and input as event 5.
+const canvasSizes = new Map()
+let canvasSyncQueued = false
+const canvasResize = typeof ResizeObserver === 'function' ? new ResizeObserver(() => queueCanvasSync()) : null
+function queueCanvasSync() {
+  if (canvasSyncQueued) return
+  canvasSyncQueued = true
+  queueMicrotask(() => { canvasSyncQueued = false; syncCanvases() })
+}
+function fitCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect()
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const w = Math.max(1, Math.round(rect.width * dpr)), h = Math.max(1, Math.round(rect.height * dpr))
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+  return { w, h }
+}
+function sendCanvas(canvas, kind, extra = {}) {
+  const index = Number(canvas.dataset.canvas)
+  if (!Number.isFinite(index) || dead) return
+  send(5, index, 0, JSON.stringify({ kind, x: 0, y: 0, width: canvas.width, height: canvas.height, key: '', button: 0, delta: 0, repeat: false, reason: '', ...extra }))
+}
+function syncCanvases() {
+  for (const [canvas] of canvasSizes) {
+    if (canvas.isConnected) continue
+    canvasSizes.delete(canvas)
+    const state = glContexts.get(canvas)
+    glContexts.delete(canvas)
+    if (liveGl === state) liveGl = null
+    canvasResize?.unobserve(canvas)
+  }
+  for (const canvas of root.querySelectorAll('canvas[data-canvas]')) {
+    const { w, h } = fitCanvas(canvas)
+    const seen = canvasSizes.get(canvas)
+    if (!seen) {
+      const state = webGlContext(canvas)
+      canvasSizes.set(canvas, { w, h, state: !!state })
+      canvasResize?.observe(canvas)
+      if (state) sendCanvas(canvas, 'mounted', { width: w, height: h })
+      else sendCanvas(canvas, 'unavailable', { width: w, height: h, reason: 'unsupported' })
+    } else if (seen.w !== w || seen.h !== h) {
+      seen.w = w
+      seen.h = h
+      if (seen.state) sendCanvas(canvas, 'resize', { width: w, height: h })
+    }
+  }
+}
+addEventListener('resize', () => queueCanvasSync(), { passive: true })
+
+function canvasPoint(canvas, e) {
+  const rect = canvas.getBoundingClientRect()
+  return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+}
+let canvasPointer = null
+root.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || e.isPrimary === false) return
+  const canvas = e.target.closest?.('canvas[data-canvas]')
+  if (!canvas) return
+  canvas.focus({ preventScroll: true })
+  try { canvas.setPointerCapture(e.pointerId) } catch {}
+  canvasPointer = { id: e.pointerId, canvas }
+  e.preventDefault()
+  sendCanvas(canvas, 'pointerdown', { ...canvasPoint(canvas, e), button: e.button })
+})
+addEventListener('pointermove', e => {
+  if (!canvasPointer || e.pointerId !== canvasPointer.id) return
+  const canvas = canvasPointer.canvas
+  if (!canvas.isConnected) return
+  sendCanvas(canvas, 'pointermove', { ...canvasPoint(canvas, e), button: e.button })
+})
+for (const what of ['pointerup', 'pointercancel']) addEventListener(what, e => {
+  if (!canvasPointer || e.pointerId !== canvasPointer.id) return
+  const canvas = canvasPointer.canvas
+  canvasPointer = null
+  if (canvas.isConnected) sendCanvas(canvas, what, { ...canvasPoint(canvas, e), button: e.button })
+})
+root.addEventListener('wheel', e => {
+  const canvas = e.target.closest?.('canvas[data-canvas]')
+  if (!canvas || document.activeElement !== canvas) return
+  e.preventDefault()
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1
+  sendCanvas(canvas, 'wheel', { ...canvasPoint(canvas, e), delta: e.deltaY * unit })
+}, { passive: false })
+root.addEventListener('keydown', e => {
+  const canvas = e.target.closest?.('canvas[data-canvas]')
+  if (!canvas || e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault()
+  sendCanvas(canvas, 'keydown', { key: e.key, repeat: e.repeat })
+})
 
 // A picture or a link in a preview sends neither a cookie nor a header, so there the address of an uploaded
 // file says who is signed in. A real site never does this: its cookie is enough.
@@ -146,8 +478,10 @@ function children(from, to) {
 function patch(have, want) {
   if (have.nodeType !== 1) { if (have.data !== want.data) have.data = want.data; return }
   // Whether a <details> is open is up to the reader, so a redraw leaves it alone. Without its tabindex a heading would lose the focus.
+  // A canvas keeps the backing-store size the host gave it; setting width or height would clear its WebGL drawing buffer.
   const stays = a => a.name === 'open' && have.localName === 'details' || a.name === 'tabindex' && have === document.activeElement
     || ['style', 'data-dragging'].includes(a.name) && 'feel' in have.dataset || ['aria-valuenow', 'data-dragging', 'data-gliding'].includes(a.name) && 'divide' in have.dataset || ['style', 'data-shown', 'data-gliding', 'data-side'].includes(a.name) && 'tips' in have.dataset || ['data-holding', 'data-armed'].includes(a.name) && 'hold' in have.dataset
+    || have.tagName === 'CANVAS' && (a.name === 'width' || a.name === 'height')
   for (const a of [...have.attributes]) if (!want.hasAttribute(a.name) && !stays(a)) have.removeAttribute(a.name)
   for (const a of want.attributes) if (have.getAttribute(a.name) !== a.value) have.setAttribute(a.name, a.value)
   if (have.tagName === 'TEXTAREA') { if (have.value !== want.value) have.value = want.value; return }
@@ -650,9 +984,16 @@ addEventListener('drop', e => {
 // A form that is switched off has no message to send.
 root.addEventListener('submit', e => { e.preventDefault(); if (e.target.dataset.submit) send(0, e.target.dataset.submit) })
 // Browsers send a form with two fields only through a submit button, and Vein draws none. Enter opens a choice of files or colors.
+// The keyboard on a phone's screen has no Shift+Enter, so there Enter adds a line to a text area and a button sends the form.
+const touch = matchMedia('(hover: none) and (pointer: coarse)')
 root.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.matches('textarea:enabled, input:enabled:not([type=file], [type=color])') && e.target.form) {
+  if (touch.matches && !e.metaKey && !e.ctrlKey && e.target.matches('textarea')) return
+  if (e.key === 'Enter' && !e.isComposing && e.target.matches('textarea:enabled, input:enabled:not([type=file], [type=color])') && e.target.form) {
+    // Shift+Enter is the browser's, such as for a new line. Held down in an input, it would send a form of one field again and again.
+    if (e.shiftKey && !(e.repeat && e.target.matches('input'))) return
     e.preventDefault()
+    // A key that is held down sends nothing more, also from a field that only now got the focus.
+    if (e.repeat) return
     // With Cmd or Ctrl it presses the button that names these keys, if the form has one.
     const other = (e.metaKey || e.ctrlKey) && e.target.form.querySelector('[aria-keyshortcuts~="Control+Enter"]:enabled')
     if (other) other.click()

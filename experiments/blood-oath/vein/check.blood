@@ -1,0 +1,157 @@
+/// The app's own check of a new or changed row: "is there still a place in this class?" The server asks it after
+/// `rule`, `paid` and `confirms` have let the row through, so it can only refuse. It has no effects, which
+/// means that the compiler lets it reach no file, no network and no secret.
+///
+/// The server runs it in a process of its own, with a limit on time and memory. What passes between the
+/// two is a [[CheckAsk]] and a [[Verdict]], as JSON.
+namespace vein
+
+/// Who decides whether a row of a table may be saved. An app writes `.By(function)`. `.TheApp` is the same as
+/// Lovablood and other readers of the declaration see it: there is a check, and only the app has the function.
+pub enum CheckedBy { Nobody, By(fn(Check) -> Option<str>), TheApp }
+
+impl std.Json for CheckedBy {
+    fn to_json(x: CheckedBy, mut out: [u8], mut at: u64) { std.Json.to_json<bool>(!(x is .Nobody), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> CheckedBy fails { std.json.Bad } { if std.Json.from_json<bool>(bytes, mut at)? { .TheApp } else { .Nobody } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CheckedBy fails { std.json.Bad } { if std.Json.from_json_at<bool>(bytes, mut at, depth)? { .TheApp } else { .Nobody } }
+    fn absent() -> CheckedBy fails { std.json.Bad } { .Nobody }
+}
+
+/// A row as a check sees it. Whoever wrote the row chose what is in its fields, so a field can be missing or
+/// hold anything. `id`, `owner` and `at` come from the server.
+pub struct Row { pub id: str = "", pub owner: str = "", pub at: u64 = 0, priv fields: std.json.Value = .Null }
+
+/// What a check gets to decide with: the new `row`, who asks, and the rows of its own table and of those in `sees`.
+/// `old` is the row as it was before a change, and `.None` for a new one. `now` is the time of the request, in
+/// milliseconds since 1970 like a row's `at`. `who.id` is empty when nobody is signed in.
+pub struct Check { pub table: str, pub row: Row, pub old: Option<Row> = .None, pub who: User = User {}, pub now: u64 = 0, priv shelves: Vec<Shelf> = [] }
+
+pub struct Shelf { name: str, rows: Vec<Row> }
+
+priv fn said(v: std.json.Value, field: str) -> str { if v.get_view(field) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn row_from(move v: std.json.Value) -> Row {
+    Row { id: said(v, "id"), owner: said(v, "owner"), at: if v.get_view("at") is .Some(x) { x.as_u64() ?? 0 } else { 0 }, fields: move v }
+}
+
+/// The text of a field. A number or `true` comes as it is written, and a missing field as `""`.
+pub fn Row.text(r: Row, field: str) -> str {
+    let .Some(v) = r.fields.get_view(field) else { return "" }
+    v.as_str() ?? v.encode()
+}
+
+/// The number in a field, also when it was saved as the text of an input. `.None` when it isn't a number.
+pub fn Row.number(r: Row, field: str) -> Option<f64> {
+    let n = std.num.parse_f64(r.text(field).trim()) catch { _ => return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+/// The whole number from 0 on in a field, also when it was saved as text. `.None` for anything else, such as -1 or 2.5.
+pub fn Row.whole(r: Row, field: str) -> Option<u64> { .Some(std.num.parse_u64(r.text(field).trim()) catch { _ => return .None }) }
+
+/// The whole row as JSON, for `std.json.decode` into a struct of the app.
+pub fn Row.json(r: Row) -> str { r.fields.encode() }
+
+/// The text of a field of the new row, as `row.text` gives it.
+pub fn Check.text(c: Check, field: str) -> str { c.row.text(field) }
+
+/// The number in a field of the new row, or `.None` when it isn't a number.
+pub fn Check.number(c: Check, field: str) -> Option<f64> { c.row.number(field) }
+
+/// The whole number from 0 on in a field of the new row, or `.None` for anything else.
+pub fn Check.whole(c: Check, field: str) -> Option<u64> { c.row.whole(field) }
+
+/// The other rows of `table` whose `field` is `value`, oldest first. A row that is being changed isn't among them.
+/// Asking for a table that `sees` doesn't name stops the check, which refuses the row.
+pub fn Check.rows(c: Check, table: str, field: str, value: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let at = c.shelf(table)
+    for r in c.shelves[at].rows { if !c.is_same(r) && r.text(field) == value { out.push(r.clone()) } }
+    out
+}
+
+/// All other rows of `table`, oldest first.
+pub fn Check.all(c: Check, table: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let at = c.shelf(table)
+    for r in c.shelves[at].rows { if !c.is_same(r) { out.push(r.clone()) } }
+    out
+}
+
+/// Whether `r` is the row that is being changed.
+priv fn Check.is_same(c: Check, r: Row) -> bool { if c.old is .Some(o) { o.id.len() > 0 && o.id == r.id } else { false } }
+
+/// Where a table is. An empty answer for one that isn't there would let every row through.
+priv fn Check.shelf(c: Check, table: str) -> u64 {
+    let at = c.shelves.find_index({ s => s.name == table }) ?? c.shelves.len()
+    assert at < c.shelves.len()
+    at
+}
+
+/// For a test: the question about a new row of `table`, written as JSON such as `std.json.encode(Signup { .. })`.
+pub fn Check.new(table: str, row: str) -> Check {
+    Check { table: table.clone(), row: row_from(std.json.decode<std.json.Value>(row) ?? .Null), shelves: [Shelf { name: table.clone(), rows: [] }] }
+}
+
+/// For a test: `rows` are the rows that `table` has already, as a JSON list.
+pub fn Check.having(move c: Check, table: str, rows: str) -> Check {
+    let list: Vec<Row> = []
+    for v in std.json.decode<Vec<std.json.Value>>(rows) ?? [] { list.push(row_from(v.clone())) }
+    c.shelves.retain({ s => s.name != table })
+    c.shelves.push(Shelf { name: table.clone(), rows: move list })
+    c
+}
+
+/// For a test: the row takes the place of `old`, which is JSON too.
+pub fn Check.changing(move c: Check, old: str) -> Check { c.old = .Some(row_from(std.json.decode<std.json.Value>(old) ?? .Null)); c }
+
+/// For a test: who asks.
+pub fn Check.from(move c: Check, who: User) -> Check { c.who = who.clone(); c }
+
+/// For a test: the time of the request, in milliseconds since 1970.
+pub fn Check.at(move c: Check, now: u64) -> Check { c.now = now; c }
+
+/// Asks the check of `c.table`, with only the tables that it may see: `data().refuses(c)` in a test. The answer
+/// is the reason to refuse the row, or `.None`. A table without a check refuses nothing.
+pub fn Data.refuses(d: Data, move c: Check) -> Option<str> {
+    let i = d.tables.find_index({ t => t.name == c.table }) ?? return .None
+    let t = d.tables[i].clone()
+    let .By(decide) = t.check else { return .None }
+    c.shelves.retain({ s => s.name == t.name || t.sees.contains(s.name) })
+    for name in t.sees { if !c.shelves.any({ s => s.name == name }) { c.shelves.push(Shelf { name: name.clone(), rows: [] }) } }
+    let why = decide(c)
+    if why is .Some(w) { .Some(w.clone()) } else { .None }
+}
+
+// What the server and the process with the check say to each other.
+
+/// `old` is empty for a new row. Rows are JSON objects with `id`, `owner` and `at`, as `cmds.list` gives them.
+@derive(std.Json)
+pub struct CheckAsk { pub table: str, @std.Json(raw) pub row: str, @std.Json(raw) pub old: str = "null", pub who: User, pub now: u64, pub tables: Vec<CheckTable> }
+
+@derive(std.Json)
+pub struct CheckTable { pub name: str, @std.Json(raw) pub rows: str }
+
+/// `ok` without a reason lets the row through.
+@derive(std.Json)
+pub struct Verdict { pub ok: bool, pub why: str = "" }
+
+/// The whole work of that process: a [[CheckAsk]] in, a [[Verdict]] out. An empty answer means that the question
+/// made no sense, and the server takes that for a failure.
+pub fn Data.decided(d: Data, ask: str) -> str {
+    let q = std.json.decode<CheckAsk>(ask) catch { _ => return "" }
+    if !d.tables.any({ t => t.name == q.table && t.check is .By(_) }) { return "" }
+    let c = Check.new(q.table, q.row).from(q.who).at(q.now)
+    if q.old != "null" { c = c.changing(q.old) }
+    for t in q.tables { c = c.having(t.name, t.rows) }
+    std.json.encode(if d.refuses(move c) is .Some(why) { Verdict { ok: false, why } } else { Verdict { ok: true } })
+}
+
+/// What is wrong with the tables' checks, or an empty text.
+pub fn Data.check_problem(d: Data) -> str {
+    for t in d.tables {
+        if t.sees.len() > 0 && t.check is .Nobody { return "The table ${t.name} has sees, which only a check uses. Add check: .By(function)." }
+        for s in t.sees { if !d.tables.any({ x => x.name == s }) { return "The check of ${t.name} sees the table \"$s\", which isn't declared." } }
+    }
+    ""
+}

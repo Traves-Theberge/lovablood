@@ -1,0 +1,120 @@
+/// The addresses that lead here, and a server that answers them on worker threads. A password hash,
+/// a write to a bucket or another company's API can take a while, and the page must not wait.
+namespace heart
+
+const DATA: u32 = 9001
+const UPLOAD: u32 = 9002
+const FILE: u32 = 9003
+const MANAGE: u32 = 9004
+// Every address needs a number of its own.
+const PREFLIGHT: u32 = 9005
+const PREFLIGHT_UPLOAD: u32 = 9006
+const PAID: u32 = 9007
+const JOBS_DUE: u32 = 9008
+pub const EVENT: u32 = 9013
+const BACKUP_PIECE: u32 = 9011
+
+/// What a server does beside answering requests. It must come back quickly when there is nothing to do.
+pub shareable service Chores { fn look_round() }
+
+pub layer NoChores: Chores { fn look_round() {} }
+
+/// How often a server that is awake looks at the clock.
+const ROUNDS_S: i64 = 20
+
+/// Adds the addresses of this package below `base`.
+pub fn add_routes(mut b: http.RouterBuilder, base: str) fails { http.RouteConflict } {
+    b.add_with_plan(.Post, "$base/_data/{op}", DATA, .Worker { max_bytes: .Some(200_000) })?
+    b.add_with_plan(.Post, "$base/_files", UPLOAD, .Worker { max_bytes: .Some(MAX_FILE) })?
+    b.add_with_plan(.Get, "$base/_files/{file}", FILE, .Worker {})?
+    b.add_with_plan(.Get, "$base/_paid/{order}", PAID, .Worker {})?
+    b.add_with_plan(.Post, "$base/_jobs", JOBS_DUE, .Worker { max_bytes: .Some(1_000) })?
+    b.add_with_plan(.Post, "$base/_manage", MANAGE, .Worker { max_bytes: .Some(MAX_FILE) })?
+    b.add_with_plan(.Post, "$base/_backup/{piece}", BACKUP_PIECE, .Worker { max_bytes: .Some(MAX_FILE) })?
+    // A preview's frame has no origin, so the browser asks before it sends a header.
+    b.add_with_plan(.Options, "$base/_data/{op}", PREFLIGHT, .Worker {})?
+    b.add_with_plan(.Options, "$base/_files", PREFLIGHT_UPLOAD, .Worker {})?
+}
+
+/// The provided `http.App` together with those addresses, and the one for Stripe's events, which a
+/// preview doesn't have.
+pub layer WithData: http.Exchange needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        add_routes(mut b, "")?
+        b.add_with_plan(.Post, "/_stripe", EVENT, .Worker { max_bytes: .Some(MAX_EVENT) })?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.App.handle(mut req)) }
+}
+
+/// `Piece` is the name of a part of a backup, and the request's body is its content.
+pub enum Want { Data(Ask), Upload(Ask), Manage(str), Piece(str), Preflight, Wrong }
+
+/// Reads a request for this package. `last` is the number of the address's last parameter.
+pub fn want_of(req: http.Request, last: u64, session: str, from: str) -> Want {
+    let route = req.route_id
+    if route == PREFLIGHT || route == PREFLIGHT_UPLOAD { return .Preflight }
+    if route == FILE { return .Data(Ask { op: "file", text: req.param(last) ?? "", session: session.clone(), seen: req.header("if-none-match") ?? "" }) }
+    if route == PAID { return .Data(Ask { op: "paid", text: req.param(last) ?? "" }) }
+    // A timer of any kind may call this, so it needs no header.
+    if route == JOBS_DUE { return .Data(Ask { op: "jobs" }) }
+    // Another site can't send this header without asking first.
+    if req.header("x-lovablood") is .None { return .Wrong }
+    if route == BACKUP_PIECE { return .Piece(req.param(last) ?? "") }
+    let text = std.text.from_utf8_lossy(req.body_bytes())
+    if route == MANAGE { return .Manage(text) }
+    if route == DATA { return .Data(Ask { op: req.param(last) ?? "", text, session: session.clone(), from: from.clone(), agent: req.header("user-agent") ?? "", marks: std.text.from_utf8_lossy(req.query()) == "marks" }) }
+    if route != UPLOAD { return .Wrong }
+    let query = std.text.from_utf8_lossy(req.query())
+    let name = ""
+    for part in query.split("&") { if part.starts_with("name=") { std.enc.push_percent_decode_form_lossy(mut name, part[5..part.len()]) } }
+    .Upload(Ask { op: "upload", name, kind: req.header("content-type") ?? "", session: session.clone(), from: from.clone() })
+}
+
+/// Only the browser itself may keep such a file, and it asks each time whether it still may show it.
+priv fn kept_closed(out: http.Response, r: Reply) -> http.Response {
+    out.clone().with_header("cache-control", "private, no-cache").with_header("etag", r.mark).with_header("vary", "cookie")
+}
+
+/// The answer without its session, which travels differently in a preview and on a real site.
+pub fn response(r: Reply) -> http.Response {
+    if r.go.len() > 0 { return http.Response.empty(303).with_header("location", r.go).with_header("cache-control", "no-store") }
+    if r.status == 304 { return kept_closed(http.Response.empty(304), r) }
+    let out = http.Response.bytes(r.status.to_u16(), r.body.clone()).with_content_type(r.kind)
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("cache-control", "no-store")
+    if r.download.len() == 0 && (r.kind.starts_with("application/json") || r.kind.starts_with("text/plain")) { return if r.mark.len() > 0 { out.with_header("x-mark", r.mark) } else { out } }
+    // Someone else's file never runs as a page of this app.
+    let safe = out.with_header("content-security-policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:").with_header("cache-control", "private, max-age=86400")
+    if r.mark.len() > 0 { safe = kept_closed(safe, r) }
+    if r.download.len() == 0 { return safe }
+    let name = ""
+    std.enc.push_percent(mut name, r.download, .Component)
+    safe.with_header("content-disposition", "attachment; filename*=UTF-8''$name")
+}
+
+/// Serves until it is stopped, or answers `false` when the port is taken. `http.WorkerHandler` answers what [[WithData]] sends to workers.
+pub fn serve(port: u16, addr: u32) -> bool needs { http.Exchange, http.WorkerHandler, Chores, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // Enough threads for slow answers to overlap. More could need more memory than a small server has.
+    let workers = std.num.clamp(http.WorkerPool.max_workers(), 1, 6)
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 200 }, workers, max_response_bytes: 24_000_000 }) catch { _ => return false }
+    defer pool.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        scope {
+            let running = fork { pool.run() }
+            defer pool.close()
+            // It begins with a pause: whoever woke this server gets their page first.
+            let rounds = fork { loop { std.tasks.sleep(std.time.seconds(ROUNDS_S)) catch { _ => break }; Chores.look_round() } }
+            let ended = provide { http.WorkerLane.FromPool(pool) } {
+                try {
+                    http.serve_exchange(port, http.ServeOptions { addr, config: http.Config { max_body: MAX_FILE } })?
+                    true
+                } catch { _ => false }
+            }
+            rounds.cancel()
+            pool.close()
+            running.join_ok()
+            ended
+        }
+    }
+}

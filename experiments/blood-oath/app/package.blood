@@ -1,0 +1,2 @@
+/// The app itself: no access to files, network or anything else on the machine.
+Package { name: "app", caps: [], deps: [Dep { name: "vein" }] }

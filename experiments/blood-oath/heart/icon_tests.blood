@@ -1,0 +1,83 @@
+namespace heart
+
+const BLUE: Color = Color { r: 0x0b, g: 0x5c, b: 0xad }
+
+/// The pixels of a drawn icon, one color number each, with the byte that begins each row.
+priv fn pixels(b: Vec<u8>) -> Vec<u8> {
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        if b[at + 4] == 'I' && b[at + 5] == 'D' { return std.compress.deflate.inflate_zlib(b.view_of()[at + 8..at + 8 + size], std.compress.deflate.Options {}) catch { _ => [] } }
+        at += size + 12
+    }
+    []
+}
+
+test "the main color is the one with a usual name, or the first that is a color at all" {
+    assert main_color(":root { --ink: #1c1f23; --problem: #a3190f; --accent: #0b5cad; }") == BLUE
+    assert main_color(":root{--accent:#0B5CADcc}") == BLUE
+    assert main_color(":root { --ink: #10131a; --paper: #fff; --left: #2447f9; --right: #ffd02b }").hex() == "#2447f9"
+    assert main_color(":root { --accent: #123; }").hex() == "#112233"
+    assert main_color(":root { --accent: oklch(50% .2 20); --ink: #222 }").hex() == "#222222"
+    // Later ones are for a dark screen.
+    assert main_color(":root { --accent: #0b5cad } @media (prefers-color-scheme: dark) { :root { --accent: #ffffff } }") == BLUE
+    for none in ["", "{", "--accent", "--accent:", "--accent: #", "--accent: #12", "p { color: #f00 }", "--accent: \"><script>"] { assert main_color(none).hex() == "#171717" }
+    assert paper_color(":root { --paper: #fafafa }").hex() == "#fafafa"
+    assert paper_color("").hex() == "#ffffff"
+}
+
+test "the letter is the first one of the title, without its mark" {
+    assert letter_of("Tips") == letter_of("  \"tips\"")
+    assert letter_of("Élan") == letter_of("E") && letter_of("ørsted") == letter_of("O")
+    assert letter_of("🍞 Bakery") == letter_of("❤️ b")
+    assert letter_of("7 days") == .Some(7)
+    for other in ["", " ", "<>&\"", "🍞", "עוגיות", "パン", "Кафе 7"] { assert letter_of(other) is .None }
+}
+
+test "every icon is a square PNG with something in its safe middle" {
+    let names: Vec<str> = ["", "🍞", "עוגיות", "パン", "<script>"]
+    for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+        let s = ""
+        std.text.push_char(mut s, c)
+        names.push(s)
+    }
+    for name in names {
+        let b = draw_icon(name, BLUE, ICON_LEAST)
+        assert icon_side(b.view_of()) == ICON_LEAST
+        let p = pixels(b)
+        assert p.len() == ICON_LEAST * (ICON_LEAST + 1)
+        let painted: u64 = 0
+        for y in 0..ICON_LEAST {
+            for x in 0..ICON_LEAST {
+                if p[y * (ICON_LEAST + 1) + x + 1] == 0 { continue }
+                painted += 1
+                // A phone may cut away everything outside a circle of 80 percent.
+                let (dx, dy) = (x.to_f64() - 95.5, y.to_f64() - 95.5)
+                assert dx * dx + dy * dy < 76.8 * 76.8
+            }
+        }
+        assert painted > 300
+    }
+    // The same title has the same mark, and another one its own.
+    assert draw_icon("パン", BLUE, 180) == draw_icon("パン", BLUE, 180)
+    assert draw_icon("パン", BLUE, 180) != draw_icon("עוגיות", BLUE, 180)
+}
+
+test "only a square PNG that is large enough can be the icon" {
+    let of = draw_icon("A", BLUE, 512)
+    assert icon_side(of.view_of()) == 512
+    assert icon_side(draw_icon("A", BLUE, 180).view_of()) == 0
+    of[19] = 1
+    assert icon_side(of.view_of()) == 0
+    assert icon_side(of.view_of()[0..20]) == 0
+    assert icon_side([]) == 0
+    assert icon_side(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>").view_of()) == 0
+}
+
+test "a title can't add anything to the manifest" {
+    let title = "\"}],\"start_url\":\"https://evil.example\\ </script>\n"
+    let m = manifest(title, BLUE, BLUE, 0)
+    assert m.contains("\"name\":${std.json.encode(title)},\"start_url\":\"/\"")
+    assert std.json.format_pretty(m)?.lines().filter({ l => l.trim().starts_with("\"start_url\"") }).len() == 1
+    assert manifest("Tips", BLUE, BLUE, 300).contains("[{\"src\":\"/pictures/icon.png\",\"sizes\":\"300x300\",\"type\":\"image/png\",\"purpose\":\"any\"}]")
+}

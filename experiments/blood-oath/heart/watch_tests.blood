@@ -1,0 +1,276 @@
+/// Who hears that something changed, and that nobody else can tell.
+namespace heart
+
+/// Somebody's open page, and what it knows of the one table it watches.
+struct Open { who: Browser = Browser {}, mark: str = "" }
+
+/// Asks as the page does. The whole answer has to be empty for whoever hears nothing.
+fn Open.hears(mut p: Open, db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules, table: str) -> bool
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    let r = p.who.ask_of(db, on, "changes", std.json.encode(vein.WatchAsk { tables: [vein.Watched { name: table.clone(), mark: p.mark.clone() }] }))
+    assert r.status == 200
+    if said(r) == "{}" { return false }
+    let marks = (std.json.decode<std.json.Value>(said(r)) ?? std.json.Value.Null).get("marks") ?? std.json.Value.Null
+    p.mark = text_at(marks, table)
+    assert said(r) == "{\"marks\":{\"$table\":\"${p.mark}\"}}" && p.mark.len() > 0
+    true
+}
+
+priv fn in_table(table: str) -> str { "{\"table\":\"$table\"}" }
+
+/// The mark that `list` gives.
+fn Open.lists(mut p: Open, db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules, table: str) -> str
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    answer(db, on, Ask { op: "list", text: in_table(table), session: p.who.session.clone(), marks: true }, []).mark
+}
+
+test "only who may read a row hears that it was added, changed or deleted" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let all: Vec<Open> = [Open {}, Open {}, Open {}, Open {}]
+        for i in 1..4u64 {
+            let made = all[i].who.ask(db, "sign-up", person("p$i@example.com"))
+            if i == 3 { assert manage(db, rules(), "{\"op\":\"set-admin\",\"id\":\"${id_in(made)}\",\"admin\":true}").status == 200 }
+        }
+        // A visitor, Ann, Bob and an admin, when Ann does something, or the admin where only an admin can.
+        for e in [("notes", "-+--"), ("tasks", "-+++"), ("posts", "++++"), ("wall", "++++"), ("inbox", "---+"), ("site", "++++")] {
+            let table = e.0.clone()
+            for i in 0..4u64 { let _ = all[i].hears(db, rules(), table); assert !all[i].hears(db, rules(), table) }
+            let id = ""
+            for op in ["insert", "update", "delete"] {
+                let by: u64 = if table == "site" || (op != "insert" && (table == "wall" || table == "inbox")) { 3 } else { 1 }
+                let r = all[by].who.ask(db, op, if op == "insert" { insert(table) } else { "{\"table\":\"$table\",\"id\":\"$id\",\"row\":\"{\\\"text\\\":\\\"bye\\\"}\"}" })
+                assert r.status == 200
+                if op == "insert" { id = id_in(r) }
+                let heard = ""
+                for i in 0..4u64 {
+                    heard.push(if all[i].hears(db, rules(), table) { "+" } else { "-" })
+                    assert !all[i].hears(db, rules(), table)
+                    // The mark of a list is that of an answer, also when the list was refused.
+                    assert all[i].lists(db, rules(), table) == all[i].mark
+                }
+                assert "$table $op $heard" == "$table $op ${e.1}"
+            }
+        }
+        // What the app doesn't declare is closed to everyone, also when it exists.
+        for table in ["_users", "_sessions", "nothing"] {
+            all[3].mark = ""
+            assert all[3].hears(db, rules(), table) && all[3].mark == CLOSED
+            assert !all[3].hears(db, rules(), table)
+        }
+        assert all[0].who.ask(db, "changes", "no").status == 400
+        }
+    }
+}
+
+test "somebody else's private rows leave no trace, and cost nobody else a look at all rows" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (ann, bob) = (Open {}, Open {})
+        let _ = ann.who.ask(db, "sign-up", person("ann@example.com"))
+        let _ = bob.who.ask(db, "sign-up", person("bob@example.com"))
+        let _ = ann.hears(db, rules(), "notes")
+        let _ = bob.hears(db, rules(), "notes")
+        // Two people without a row see the same, so the mark names nobody.
+        assert ann.mark == bob.mark
+        assert ann.who.ask(db, "insert", insert("notes")).status == 200
+        assert look(db, { s => s.marks.len() })? == 1
+        assert !bob.hears(db, rules(), "notes") && ann.hears(db, rules(), "notes")
+        assert look(db, { s => s.marks.len() })? == 2
+        // Worked out anew, it is still the same.
+        std.sync.Shared.with_mutex(db, { mut s => s.marks.clear() })
+        assert !bob.hears(db, rules(), "notes")
+        }
+    }
+}
+
+test "signing in or out, and an admin who isn't one any more" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (p, v) = (Open {}, Browser {})
+        assert p.hears(db, rules(), "notes") && p.mark == CLOSED
+        let id = id_in(p.who.ask(db, "sign-up", person("ann@example.com")))
+        assert p.hears(db, rules(), "notes") && p.mark != CLOSED
+        assert p.who.ask(db, "sign-out", "").status == 200
+        assert p.hears(db, rules(), "notes") && p.mark == CLOSED
+        assert p.who.ask(db, "sign-in", person("ann@example.com")).status == 200
+        p.mark = ""
+        assert p.hears(db, rules(), "inbox") && p.mark == CLOSED
+        for admin in [true, false] {
+            assert manage(db, rules(), "{\"op\":\"set-admin\",\"id\":\"$id\",\"admin\":$admin}").status == 200
+            assert p.hears(db, rules(), "inbox") && (p.mark == CLOSED) != admin
+            // Once it is closed, what others send in there doesn't show.
+            assert v.ask(db, "insert", insert("inbox")).status == 200
+            assert p.hears(db, rules(), "inbox") == admin
+        }
+        // Someone whose address isn't confirmed may look, so they hear too.
+        let strict = rules()
+        strict.data.confirms = true
+        let new = Open {}
+        assert new.who.ask_of(db, strict, "sign-up", person("new@example.com")).status == 200
+        assert new.who.ask_of(db, strict, "insert", insert("tasks")).status == 403
+        assert new.hears(db, strict, "tasks") && new.mark != CLOSED
+        // An account that was deleted hears nothing more.
+        let _ = p.hears(db, rules(), "tasks")
+        assert manage(db, rules(), "{\"op\":\"delete-user\",\"id\":\"$id\"}").status == 200
+        assert p.hears(db, rules(), "tasks") && p.mark == CLOSED
+        }
+    }
+}
+
+test "a table that has to be paid for tells nothing to who didn't pay, and Stripe isn't asked" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let sold = rules()
+        sold.public = true
+        sold.pay.live = "sk_nobody"
+        sold.data.prices = [vein.Price { name: "book", label: "The book", cents: 900 }]
+        for i in 0..sold.data.tables.len() { if sold.data.tables[i].name == "site" { sold.data.tables[i].paid = ["book"] } }
+        let (p, stranger) = (Open {}, Open {})
+        let id = id_in(p.who.ask(db, "sign-up", person("ann@example.com")))
+        let add = "{\"op\":\"insert\",\"table\":\"site\",\"row\":\"{}\"}"
+        assert p.hears(db, sold, "site") && p.mark == CLOSED && stranger.hears(db, sold, "site") && stranger.mark == CLOSED
+        assert manage(db, sold, add).status == 200
+        assert !p.hears(db, sold, "site") && !stranger.hears(db, sold, "site")
+        for x in [("paid", true, true), ("refunded", true, false), ("paid", true, true), ("ended", true, false), ("open", false, false)] {
+            put_rows(db, [an_order("o", id, x.0)])?
+            assert p.hears(db, sold, "site") == x.1
+            assert (p.mark != CLOSED) == x.2
+            assert manage(db, sold, add).status == 200
+            assert p.hears(db, sold, "site") == x.2
+            assert !stranger.hears(db, sold, "site")
+        }
+        // Somebody else's order opens nothing, and a test payment opens nothing in a published app.
+        put_rows(db, [an_order("x", "someone", "paid")])?
+        assert !p.hears(db, sold, "site")
+        let trial = an_order("t", id, "paid")
+        trial.row.body = trial.row.body.replace("\"trial\":false", "\"trial\":true")
+        put_rows(db, [trial])?
+        assert !p.hears(db, sold, "site")
+        sold.public = false
+        assert p.hears(db, sold, "site")
+        // The orders were last asked about in 1970, so `list` would ask now.
+        assert look(db, { s => s.tries.any({ t => t.key.starts_with("confirm") }) })? == false
+        }
+    }
+}
+
+test "a server that starts again, another one, and a row that comes and goes" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let (one, two, late) = (new_store(), new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move one)
+        defer std.sync.Shared.release_mutex(move two)
+        defer std.sync.Shared.release_mutex(move late)
+        let (p, v, early) = (Open {}, Browser {}, Open {})
+        // This one has looked before there was anything, and then reads a snapshot.
+        assert early.hears(late, rules(), "wall")
+        for i in 0..SNAP_EVERY { v.from = "$i"; assert v.ask(one, "insert", insert("wall")).status == 200 }
+        assert p.hears(one, rules(), "wall")
+        assert !p.hears(two, rules(), "wall")
+        std.sync.Shared.with_mutex(late, { mut s => s.checked_ns = 0 })
+        assert early.hears(late, rules(), "wall") && early.mark == p.mark
+        // What another copy of the server wrote is heard when this one reads it.
+        assert v.ask(two, "insert", insert("wall")).status == 200
+        std.sync.Shared.with_mutex(one, { mut s => s.checked_ns = 0 })
+        assert p.hears(one, rules(), "wall")
+        // A row came and went between two questions, but the page listed it meanwhile. The two marks differ, and
+        // that is how the page finds out.
+        let before = p.mark.clone()
+        let id = id_in(v.ask(one, "insert", insert("wall")))
+        let listed = p.lists(one, rules(), "wall")
+        assert manage(one, rules(), "{\"op\":\"delete\",\"table\":\"wall\",\"id\":\"$id\"}").status == 200
+        assert !p.hears(one, rules(), "wall")
+        assert listed != before && p.lists(one, rules(), "wall") == before
+        }
+    }
+}
+
+priv fn notes_of(db: std.sync.Shared<std.sync.Mutex<State>>, who: vein.User) -> str { std.sync.Shared.with_mutex(db, { mut s => s.mark(.Private, "notes", who) }) }
+
+test "a backup that is put back is heard by who had rows, and by nobody else" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (ann, bob) = (Open {}, Open {})
+        let _ = ann.who.ask(db, "sign-up", person("ann@example.com"))
+        let _ = bob.who.ask(db, "sign-up", person("bob@example.com"))
+        let (was, _) = copy_of(db, rules())?
+        let text = as_text(was)
+        assert ann.who.ask(db, "insert", insert("notes")).status == 200
+        // Putting it back ends every session, so the same people are asked for by their numbers here.
+        let on = rules()
+        let (a, b) = (person_of(db, on, ann.who.session)?, person_of(db, on, bob.who.session)?)
+        let (a1, b1) = (notes_of(db, a), notes_of(db, b))
+        assert a1 != b1
+        let _ = ann.hears(db, on, "notes")
+        let (_, seq) = copy_of(db, on)?
+        send_text("00000000000000aa", text)
+        assert manage(db, on, back_ask("00000000000000aa", seq, text)).status == 200
+        // Such a change doesn't say whose row goes.
+        assert notes_of(db, a) == b1 && notes_of(db, b) == b1
+        assert ann.hears(db, on, "notes") && ann.mark == CLOSED
+        }
+    }
+}
+
+test "many changes at once, an import and a person who goes" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let p = Open {}
+        assert p.hears(db, rules(), "site")
+        assert manage(db, rules(), import_ask("00000000000000aa", "site", 0, 300)).status == 200
+        assert p.hears(db, rules(), "site") && !p.hears(db, rules(), "site")
+        }
+    }
+}
+
+/// Five seconds in which so many pages ask as often as they were told to.
+priv fn five_seconds(mut p: Pace, mut now: u64, pages: u64, took: u64) {
+    let n = (pages.to_f64() * 5.0 / p.wait).to_u64()
+    for _i in 0..n { now += 5_000_000_000 / n; p.count(now, took) }
+    now += 5_000_000_000 % n + 1
+}
+
+test "pages wait longer while there are many, and no longer once it is quiet" {
+    let p = Pace {}
+    let now: u64 = 1
+    for _i in 0..4 { five_seconds(mut p, mut now, 60, 50_000) }
+    assert p.wait == 3.0
+    for _i in 0..8 { five_seconds(mut p, mut now, 1000, 50_000) }
+    assert p.wait > 8.0 && p.wait < 13.0
+    for _i in 0..8 { five_seconds(mut p, mut now, 100_000, 50_000) }
+    assert p.wait == 60.0
+    for _i in 0..12 { five_seconds(mut p, mut now, 60, 50_000) }
+    assert p.wait == 3.0
+    // A few that take long count as well.
+    for _i in 0..8 { five_seconds(mut p, mut now, 60, 500_000_000) }
+    assert p.wait > 10.0
+}

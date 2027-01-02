@@ -1,0 +1,178 @@
+/// Accounts and sessions. A password is kept only as an Argon2id hash and a session only as a hash,
+/// so neither can be read out of the data. The hashing is Blood's own and unaudited.
+namespace heart
+
+/// `unconfirmed` is someone who signed up and hasn't shown yet that the address is theirs. Accounts from
+/// before there was such a thing, and the ones the owner adds, don't have it.
+@derive(std.Json)
+pub struct Person { pub email: str, pub salt: str, pub hash: str, pub admin: bool = false, pub unconfirmed: bool = false }
+
+@derive(std.Json)
+struct Session { user: str, until: u64 }
+
+/// What OWASP recommends for Argon2id: 19 MiB of memory and two passes.
+priv fn hashed(password: str, salt: str) -> str fails { Down } {
+    let h = std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt), 19456u32, 2u32, 1u32, 32) catch { _ => fail Down {} }
+    std.enc.hex_str(h)
+}
+
+priv fn digest(s: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(s))
+    std.enc.hex_32(h.finish())
+}
+
+/// One spelling for each address. `is_email` refuses an address that isn't ASCII.
+pub fn email_of(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s.trim())
+    for i in 0..b.len() {
+        if b[i] >= 128 { return s.trim().clone() }
+        out.push_byte(std.text.ascii_lower(b[i]))
+    }
+    out
+}
+
+priv fn is_email(s: str) -> bool {
+    let at = s.find("@") ?? return false
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if b[i] <= 32 || b[i] >= 127 || b[i] == '<' || b[i] == '>' || b[i] == '"' { return false } }
+    s.len() <= 200 && at > 0 && s.count("@") == 1 && s[at..s.len()].contains(".")
+}
+
+pub fn person_in(r: Row) -> Person { std.json.decode<Person>(r.body) ?? Person { email: "", salt: "", hash: "" } }
+
+priv fn row_by_email(s: State, email: str) -> Option<Row> {
+    for r in s.rows("_users") { if person_in(r).email == email { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn user_in(rules: Rules, r: Row) -> vein.User {
+    let p = person_in(r)
+    vein.User { id: r.id.clone(), email: p.email, admin: p.admin, unconfirmed: rules.data.confirms && p.unconfirmed }
+}
+
+/// Who holds `session`. Nobody has an empty id.
+pub fn person_of(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, session: str) -> vein.User needs { Bucket, std.sys.Clock } fails { Down } {
+    if session.len() != 64 { return vein.User {} }
+    let id = digest(session)
+    let now = now_ms()
+    look(db, { s =>
+        let .Some(r) = s.row("_sessions", id) else { return vein.User {} }
+        let x = std.json.decode<Session>(r.body) catch { _ => return vein.User {} }
+        if x.until < now { return vein.User {} }
+        let .Some(u) = s.row("_users", x.user) else { return vein.User {} }
+        user_in(rules, u)
+    })?
+}
+
+/// Why a password is refused, or an empty text.
+priv fn weak(p: str) -> str {
+    if p.len() < 8 { "Use at least 8 characters for the password." } else if p.len() > 200 { "That password is too long." } else { "" }
+}
+
+/// The rows that sign `user` in with a new session, and that session.
+priv fn new_session(user: str, now: u64) -> (Change, str) needs { std.sys.Random } fails { Down } {
+    let token = random_hex(32)?
+    let row = Row { id: digest(token), owner: user.clone(), at: now, body: std.json.encode(Session { user: user.clone(), until: now + SESSION_MS }) }
+    (Change { table: "_sessions", row }, token)
+}
+
+/// Ends the sessions of `user`: the expired ones, or all.
+priv fn end_sessions(s: State, user: str, all: bool, now: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for r in s.rows("_sessions") {
+        if r.owner != user { continue }
+        let x = std.json.decode<Session>(r.body) ?? Session { user: "", until: 0 }
+        if all || x.until < now { out.push(Change { table: "_sessions", gone: true, row: r.clone() }) }
+    }
+    out
+}
+
+priv fn account(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    if a.op == "sign-out" {
+        let id = digest(a.session)
+        return change(db, { s =>
+            let out = Reply { body: std.bytes.of_str("{}"), session: .Some("") }
+            let .Some(r) = s.row("_sessions", id) else { return Plan { reply: out } }
+            Plan { changes: [Change { table: "_sessions", gone: true, row: r }], reply: out }
+        })?
+    }
+    if rules.data.accounts == .Off { return refuse(404, "This app has no accounts.") }
+    let q = std.json.decode<vein.PersonAsk>(a.text) catch { _ => return refuse(400, "That request isn't valid.") }
+    let email = email_of(q.email)
+    let now = now_ms()
+    if a.op == "forgot" { return forgot(db, rules, a, email)? }
+    if a.op == "reset" { return reset(db, rules, a, email, q.password, q.next)? }
+    if a.op == "sign-up" {
+        if rules.data.accounts == .Closed { return refuse(403, "You can't sign up here yourself. Ask the owner to add you.") }
+        if !is_email(email) { return refuse(400, "Enter a valid email address.") }
+        let why = weak(q.password)
+        if why.len() > 0 { return refuse(400, why) }
+        if !allow(db, "sign-up ${a.from}", 10, 3600) { return refuse(429, "Too many new accounts from here. Try again later.") }
+        let salt = random_hex(16)?
+        let row = Row { id: random_hex(12)?, owner: "", at: now, body: std.json.encode(Person { email: email.clone(), salt: salt.clone(), hash: hashed(q.password, salt)?, unconfirmed: rules.data.confirms }) }
+        let (session, token) = new_session(row.id, now)?
+        let said = Reply { body: std.bytes.of_str(std.json.encode(user_in(rules, row))), session: .Some(token) }
+        let done = change(db, { s =>
+            if row_by_email(s, email) is .Some(_) { return Plan { reply: refuse(409, "That email already has an account. Sign in instead.") } }
+            Plan { changes: [Change { table: "_users", row: row.clone() }, session.clone()], reply: said.clone() }
+        })?
+        // The account is there whatever becomes of the email, and they can ask for another.
+        if done.status == 200 && rules.data.confirms { let _ = send_code(db, rules, row.id, email) catch { Down { .. } => false } }
+        return done
+    }
+    // Not in the branch that needs it: Blood 0.0.25 then loses track of `rules`, since a check is a function in them.
+    let who = if a.op == "sign-in" { vein.User {} } else { person_of(db, rules, a.session)? }
+    let found = if a.op == "sign-in" {
+        // One address can't lock another out, and a password can't be guessed from many addresses either.
+        let ok = allow(db, "sign-in ${a.from} $email", 10, 900) && allow(db, "sign-in ${a.from}", 50, 900) && allow(db, "sign-in to $email", 200, 3600)
+        if !ok { return refuse(429, "Too many tries. Wait 15 minutes.") }
+        look(db, { s => row_by_email(s, email) })?
+    } else {
+        if who.id.len() == 0 { return refuse(401, "Sign in first.") }
+        if !allow(db, "password ${who.id}", 10, 900) { return refuse(429, "Too many tries. Wait 15 minutes.") }
+        look(db, { s => s.row("_users", who.id) })?
+    }
+    // An unknown email takes as long as a wrong password, so the time doesn't tell which it was.
+    let p = if found is .Some(r) { person_in(r) } else { Person { email: "", salt: "none-none-none-1", hash: "" } }
+    let right = std.crypto.ct_eq(std.bytes.of_str(hashed(q.password, p.salt)?), std.bytes.of_str(p.hash))
+    let .Some(row) = found else { return refuse(401, "The email or the password is wrong.") }
+    if !right { return refuse(401, if a.op == "sign-in" { "The email or the password is wrong." } else { "The current password is wrong." }) }
+    let (session, token) = new_session(row.id, now)?
+    let said = Reply { body: std.bytes.of_str(std.json.encode(user_in(rules, row))), session: .Some(token) }
+    if a.op == "sign-in" {
+        return change(db, { s =>
+            let out = end_sessions(s, row.id, false, now)
+            out.push(session.clone())
+            Plan { changes: move out, reply: said.clone() }
+        })?
+    }
+    let why = weak(q.next)
+    if why.len() > 0 { return refuse(400, why) }
+    let salt = random_hex(16)?
+    let hash = hashed(q.next, salt)?
+    change(db, { s =>
+        let .Some(now_row) = s.row("_users", row.id) else { return Plan { reply: refuse(401, "Sign in first.") } }
+        let out = end_sessions(s, row.id, true, now)
+        out.push(with_password(now_row, salt, hash))
+        out.push(session.clone())
+        Plan { changes: move out, reply: said.clone() }
+    })?
+}
+
+pub fn with_password(r: Row, salt: str, hash: str) -> Change {
+    let p = person_in(r)
+    p.salt = salt.clone()
+    p.hash = hash.clone()
+    Change { table: "_users", row: with_person(r, p) }
+}
+
+pub fn with_person(r: Row, p: Person) -> Row { Row { id: r.id.clone(), owner: "", at: r.at, body: std.json.encode(p) } }
+
+/// The same person, whose address is now known to be theirs.
+priv fn address_confirmed(r: Row) -> Row {
+    let p = person_in(r)
+    p.unconfirmed = false
+    with_person(r, p)
+}

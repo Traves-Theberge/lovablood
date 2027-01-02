@@ -1,0 +1,227 @@
+/// A small interactive 3D scene: a coloured cube drawn with WebGL2 from Blood.
+namespace app
+
+/// The name in the browser tab.
+pub const TITLE: str = "A cube in Blood"
+
+/// The camera distance the scene starts at, and returns to on Reset view.
+priv const START_DISTANCE: f32 = 5.8
+
+priv const NO_WEBGL: str = "This scene needs WebGL2, which this browser does not provide."
+priv const LOST: str = "The 3D view lost its graphics context. Reload the page, or hide and show the scene, to see it again."
+
+/// What the app keeps on its server, and who may see it. Nothing yet.
+pub fn data() -> vein.Data { vein.Data {} }
+
+@derive(Eq)
+pub enum Msg { Canvas(str), Reset, Toggle }
+
+pub enum Status { Waiting, Ready, Unavailable }
+
+pub struct Model {
+    pub yaw: f32 = 0.35
+    pub pitch: f32 = 0.25
+    pub distance: f32 = START_DISTANCE
+    pub dragging: bool = false
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub width: u32 = 640
+    pub height: u32 = 400
+    pub status: Status = .Waiting
+    pub hidden: bool = false
+    pub notice: str = ""
+    /// The WebGL handles are kept here so a drag doesn't rebuild them. They are only read by `render`.
+    pub program: u32 = 0
+    pub vao: u32 = 0
+}
+
+/// Runs once, before the first draw.
+pub fn start(mut _m: Model, mut _cmds: vein.Cmds<Msg>) {}
+
+pub fn draw(m: Model, mut v: vein.View<Msg>) {
+    v.describe("An interactive coloured cube drawn in Blood with WebGL2.")
+    v.el("main", "page", "page") { mut v =>
+        v.text("h1", "title", "", "A cube in Blood")
+        v.text("p", "intro", "intro", "Drag the cube, or use the arrow keys or WASD. With the cube focused, scroll or press + and - to change the camera distance.")
+        if !m.hidden {
+            v.canvas("scene", "scene", "Interactive 3D cube. Drag it or use the arrow keys and WASD to turn it; with it focused, scroll or press plus and minus to change the camera distance.", { move text => Msg.Canvas(text) })
+        }
+        let notice = if !m.hidden && m.status is .Unavailable { m.notice.clone() } else { "" }
+        v.status("fallback", "fallback", notice)
+        v.el("div", "controls", "controls") { mut v =>
+            v.button("toggle", "toggle", if m.hidden { "Show scene" } else { "Hide scene" }, .Toggle)
+            v.button("reset", "reset", "Reset view", .Reset)
+        }
+    }
+}
+
+priv fn reset(mut m: Model) {
+    m.yaw = 0.35
+    m.pitch = 0.25
+    m.distance = START_DISTANCE
+    m.dragging = false
+}
+
+priv fn fit_pitch(v: f32) -> f32 { if v < -1.45 { -1.45 } else if v > 1.45 { 1.45 } else { v } }
+priv fn fit_distance(v: f32) -> f32 { if v < 1.8 { 1.8 } else if v > 8.0 { 8.0 } else { v } }
+
+priv fn turn(mut m: Model, key: str) {
+    if key == "ArrowLeft" || key == "a" || key == "A" { m.yaw -= 0.12 }
+    else if key == "ArrowRight" || key == "d" || key == "D" { m.yaw += 0.12 }
+    else if key == "ArrowUp" || key == "w" || key == "W" { m.pitch = fit_pitch(m.pitch + 0.12) }
+    else if key == "ArrowDown" || key == "s" || key == "S" { m.pitch = fit_pitch(m.pitch - 0.12) }
+    else if key == "+" || key == "=" { m.distance = fit_distance(m.distance - 0.3) }
+    else if key == "-" || key == "_" { m.distance = fit_distance(m.distance + 0.3) }
+    else if key == "r" || key == "R" { reset(mut m) }
+}
+
+pub fn on(mut m: Model, move msg: Msg, mut cmds: vein.Cmds<Msg>) {
+    match msg {
+        .Reset => {
+            reset(mut m)
+            if !m.hidden { cmds.focus("scene") }
+        }
+        .Toggle => {
+            m.hidden = !m.hidden
+            m.dragging = false
+            if !m.hidden {
+                m.status = .Waiting
+                m.notice = ""
+            }
+        }
+        .Canvas(text) => {
+            let e = std.json.decode<vein.CanvasEvent>(text) ?? vein.CanvasEvent {}
+            if e.kind == "mounted" {
+                m.status = .Ready
+                m.notice = ""
+                m.program = 0
+                m.vao = 0
+                m.dragging = false
+                if e.width > 0 { m.width = e.width }
+                if e.height > 0 { m.height = e.height }
+            } else if e.kind == "resize" {
+                if e.width > 0 { m.width = e.width }
+                if e.height > 0 { m.height = e.height }
+            } else if e.kind == "unavailable" {
+                m.status = .Unavailable
+                m.dragging = false
+                m.program = 0
+                m.vao = 0
+                m.notice = if e.reason == "lost" { LOST } else { NO_WEBGL }
+            } else if e.kind == "pointerdown" {
+                m.dragging = true
+                m.last_x = e.x
+                m.last_y = e.y
+            } else if e.kind == "pointermove" {
+                if m.dragging {
+                    let dx = e.x - m.last_x
+                    let dy = e.y - m.last_y
+                    m.last_x = e.x
+                    m.last_y = e.y
+                    m.yaw -= dx * 0.008
+                    m.pitch = fit_pitch(m.pitch + dy * 0.008)
+                }
+            } else if e.kind == "pointerup" || e.kind == "pointercancel" {
+                m.dragging = false
+            } else if e.kind == "wheel" {
+                m.distance = fit_distance(m.distance + e.delta * 0.002)
+            } else if e.kind == "keydown" {
+                turn(mut m, e.key)
+            }
+        }
+    }
+}
+
+/// Draws the cube. The browser-only `vein_paint` export calls this after each message;
+/// `blood check` and the server never call it, so the app stays usable without WebGL.
+pub fn render(mut m: Model) needs { webgl.WebGl } {
+    if m.hidden { return }
+    if m.status is .Waiting { return }
+    if m.status is .Unavailable { return }
+    let ctx = webgl.WebGl.create_context(c"scene")
+    if ctx <= 0 { return }
+    if m.program == 0 { init_gl(mut m) }
+    if m.program == 0 { return }
+    let w = if m.width < 1 { 1u32 } else { m.width }
+    let h = if m.height < 1 { 1u32 } else { m.height }
+    let aspect = w.to_f32() / h.to_f32()
+    let eye = math3d.Vec3 { x: 0.0, y: 0.0, z: m.distance }
+    let target = math3d.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let up = math3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let view = math3d.Mat4.look_at(eye, target, up)
+    let proj = math3d.Mat4.perspective(0.9, aspect, 0.1, 100.0)
+    let model = math3d.Mat4.rotation_y(m.yaw).mul(math3d.Mat4.rotation_x(m.pitch))
+    let mvp = proj.mul(view).mul(model)
+    webgl.WebGl.viewport(w, h)
+    webgl.WebGl.enable_depth()
+    webgl.WebGl.disable_cull()
+    webgl.WebGl.clear(0.07, 0.08, 0.11, 1.0)
+    webgl.WebGl.use_program(m.program)
+    webgl.WebGl.bind_vertex_array(m.vao)
+    webgl.WebGl.uniform_matrix4fv(m.program, c"u_mvp", mvp.m)
+    webgl.WebGl.uniform3f(m.program, c"u_light", 0.35, 0.65, 0.7)
+    webgl.WebGl.draw_elements(36u32, webgl.GL_TRIANGLES, 0u32)
+}
+
+priv fn init_gl(mut m: Model) needs { webgl.WebGl } {
+    let vs = webgl.WebGl.make_shader(webgl.GL_VERTEX_SHADER)
+    webgl.WebGl.shader_source(vs, c"#version 300 es\nlayout(location = 0) in vec3 a_pos;\nlayout(location = 1) in vec3 a_normal;\nlayout(location = 2) in vec3 a_color;\nuniform mat4 u_mvp;\nout vec3 v_normal;\nout vec3 v_color;\nvoid main() {\n  v_normal = a_normal;\n  v_color = a_color;\n  gl_Position = u_mvp * vec4(a_pos, 1.0);\n}\n")
+    if !webgl.WebGl.compile_shader(vs) { return }
+    let fs = webgl.WebGl.make_shader(webgl.GL_FRAGMENT_SHADER)
+    webgl.WebGl.shader_source(fs, c"#version 300 es\nprecision highp float;\nin vec3 v_normal;\nin vec3 v_color;\nuniform vec3 u_light;\nout vec4 o_color;\nvoid main() {\n  float d = max(dot(normalize(v_normal), normalize(u_light)), 0.0);\n  o_color = vec4(v_color * (0.35 + 0.65 * d), 1.0);\n}\n")
+    if !webgl.WebGl.compile_shader(fs) { return }
+    let prog = webgl.WebGl.make_program()
+    webgl.WebGl.attach_shader(prog, vs)
+    webgl.WebGl.attach_shader(prog, fs)
+    if !webgl.WebGl.link_program(prog) { return }
+    let vao = webgl.WebGl.make_vertex_array()
+    webgl.WebGl.bind_vertex_array(vao)
+    let vbo = webgl.WebGl.make_buffer()
+    webgl.WebGl.bind_buffer(webgl.GL_ARRAY_BUFFER, vbo)
+    let verts: [f32] = [
+        1.0f32, -1.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.9f32, 0.3f32, 0.3f32,
+        1.0f32, 1.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.9f32, 0.3f32, 0.3f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.9f32, 0.3f32, 0.3f32,
+        1.0f32, -1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.9f32, 0.3f32, 0.3f32,
+        -1.0f32, -1.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, 0.3f32, 0.6f32, 0.9f32,
+        -1.0f32, 1.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, 0.3f32, 0.6f32, 0.9f32,
+        -1.0f32, 1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, 0.3f32, 0.6f32, 0.9f32,
+        -1.0f32, -1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, 0.3f32, 0.6f32, 0.9f32,
+        -1.0f32, 1.0f32, -1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.9f32, 0.8f32, 0.3f32,
+        -1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.9f32, 0.8f32, 0.3f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.9f32, 0.8f32, 0.3f32,
+        1.0f32, 1.0f32, -1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.9f32, 0.8f32, 0.3f32,
+        -1.0f32, -1.0f32, 1.0f32, 0.0f32, -1.0f32, 0.0f32, 0.5f32, 0.8f32, 0.5f32,
+        -1.0f32, -1.0f32, -1.0f32, 0.0f32, -1.0f32, 0.0f32, 0.5f32, 0.8f32, 0.5f32,
+        1.0f32, -1.0f32, -1.0f32, 0.0f32, -1.0f32, 0.0f32, 0.5f32, 0.8f32, 0.5f32,
+        1.0f32, -1.0f32, 1.0f32, 0.0f32, -1.0f32, 0.0f32, 0.5f32, 0.8f32, 0.5f32,
+        -1.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.7f32, 0.4f32, 0.9f32,
+        1.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.7f32, 0.4f32, 0.9f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.7f32, 0.4f32, 0.9f32,
+        -1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.7f32, 0.4f32, 0.9f32,
+        1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.3f32, 0.8f32, 0.7f32,
+        -1.0f32, -1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.3f32, 0.8f32, 0.7f32,
+        -1.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.3f32, 0.8f32, 0.7f32,
+        1.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.3f32, 0.8f32, 0.7f32,
+    ]
+    webgl.WebGl.buffer_data_f32(webgl.GL_ARRAY_BUFFER, verts)
+    webgl.WebGl.enable_attrib(0u32)
+    webgl.WebGl.attrib_pointer(0u32, 3u32, 36u32, 0u32)
+    webgl.WebGl.enable_attrib(1u32)
+    webgl.WebGl.attrib_pointer(1u32, 3u32, 36u32, 12u32)
+    webgl.WebGl.enable_attrib(2u32)
+    webgl.WebGl.attrib_pointer(2u32, 3u32, 36u32, 24u32)
+    let ibo = webgl.WebGl.make_buffer()
+    webgl.WebGl.bind_buffer(webgl.GL_ELEMENT_ARRAY_BUFFER, ibo)
+    let indices: [u32] = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        8u32, 9u32, 10u32, 8u32, 10u32, 11u32,
+        12u32, 13u32, 14u32, 12u32, 14u32, 15u32,
+        16u32, 17u32, 18u32, 16u32, 18u32, 19u32,
+        20u32, 21u32, 22u32, 20u32, 22u32, 23u32,
+    ]
+    webgl.WebGl.buffer_data_u32(webgl.GL_ELEMENT_ARRAY_BUFFER, indices)
+    m.program = prog
+    m.vao = vao
+}

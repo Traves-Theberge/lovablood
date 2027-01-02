@@ -1,0 +1,12 @@
+/// Asks each check about rows that no form of the app would send, so a crash is found before anyone meets it.
+namespace web
+
+test "a check survives rows with missing and strange fields" {
+    let d = app.data()
+    for t in d.tables {
+        for row in ["{}", "{\"id\":\"1\",\"owner\":\"\",\"at\":0}"] {
+            let _ = d.refuses(vein.Check.new(t.name, row))
+            let _ = d.refuses(vein.Check.new(t.name, row).changing(row))
+        }
+    }
+}

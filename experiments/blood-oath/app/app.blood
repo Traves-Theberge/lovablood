@@ -1,0 +1,303 @@
+/// A small local sign-up and sign-in demo. Blood Oath lives in the server's copy of `server/`; the app
+/// itself has no dependencies and talks to Blood Oath's HTTP routes through `vein.Cmds.fetch`.
+namespace app
+
+pub const TITLE: str = "Blood Oath demo"
+
+/// Nothing is kept in Lovablood's own tables or accounts. Blood Oath keeps its accounts in SQLite on
+/// the server, in its own file.
+pub fn data() -> vein.Data { vein.Data {} }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct OathUser {
+    pub id: str = ""
+    pub email: str = ""
+    pub name: Option<str> = .None
+    pub image: Option<str> = .None
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct OathSession {
+    pub id: str = ""
+    pub user_id: str = ""
+    pub user_agent: Option<str> = .None
+    pub created_at: i64 = 0
+    pub signed_in_at: i64 = 0
+    pub last_seen_at: i64 = 0
+    pub idle_expires_at: i64 = 0
+    pub expires_at: i64 = 0
+    pub second_step_at: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct SignedIn {
+    pub user: OathUser = OathUser {}
+    pub session: OathSession = OathSession {}
+}
+
+@derive(std.Json)
+pub struct Refusal {
+    @std.Json(rename: "_tag")
+    pub tag: str = ""
+    pub message: str = ""
+    @std.Json(rename: "retryAfterSeconds")
+    pub retry_after_seconds: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct SignUpRequest {
+    pub email: str = ""
+    pub password: str = ""
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SignInRequest {
+    pub email: str = ""
+    pub password: str = ""
+}
+
+@derive(std.Json)
+pub struct ConfirmRequest {
+    pub token: str = ""
+    pub password: str = ""
+}
+
+@derive(Eq)
+pub enum Screen { SignIn, SignUp, Confirm }
+
+@derive(Eq)
+pub enum Msg {
+    Moved, SessionChecked, TokenLoaded
+    Email(str), Password(str), Name(str), Link(str), ConfirmPassword(str)
+    Show(Screen), Submit
+    SignUpAnswered, ConfirmAnswered, SignInAnswered
+    SignOut, SignOutAnswered
+}
+
+pub struct Model {
+    pub page: str = "/"
+    /// False until the server has said who is signed in, so the sign-in form doesn't flash.
+    pub ready: bool = false
+    pub screen: Screen = .SignIn
+    pub email: str = "", pub password: str = "", pub name: str = ""
+    /// The confirmation token from the link, and what was pasted or typed by hand.
+    pub token: str = "", pub link: str = ""
+    pub confirm_password: str = ""
+    pub me: OathUser = OathUser {}
+    pub busy: bool = false
+    pub said: str = "", pub notice: str = ""
+}
+
+pub fn start(mut _m: Model, mut cmds: vein.Cmds<Msg>) {
+    cmds.pages([("/", "Home"), ("/confirm", "Confirm")], .Moved)
+    // A session cookie from an earlier visit says who is signed in. 401 is the normal signed-out answer.
+    cmds.fetch("GET", "/api/auth/session", "", .SessionChecked)
+}
+
+/// The confirmation token in a pasted link or link fragment, or the text itself when it is just a token.
+pub fn token_of(text: str) -> str {
+    let s = text.trim().clone()
+    if s.len() == 0 { return "" }
+    let marker = if s.contains("#token=") { "#token=" } else if s.contains("token=") { "token=" } else { "" }
+    if marker.len() == 0 { return s }
+    let start = (s.find(marker) ?? 0) + marker.len()
+    let rest = s[start..s.len()].clone()
+    let end = rest.find("&") ?? rest.find(" ") ?? rest.len()
+    rest[..end].trim().clone()
+}
+
+/// The sentence for a failed request: Blood Oath's own message when it sent one, or a plain fallback.
+pub fn failure(status: u64, body: str) -> str {
+    if status == 0 { return "There was no answer. Check your connection and try again." }
+    let parsed = std.json.decode<Refusal>(body) ?? Refusal {}
+    if parsed.message.len() > 0 { return parsed.message }
+    let plain = body.trim().clone()
+    if plain.len() > 0 && !plain.starts_with("<") && plain.len() < 200 { return plain }
+    "Something went wrong (HTTP $status)."
+}
+
+priv fn signed_in(body: str) -> OathUser {
+    let got = std.json.decode<SignedIn>(body) ?? SignedIn {}
+    got.user
+}
+
+pub fn draw(m: Model, mut v: vein.View<Msg>) {
+    v.el("main", "page", "page") { mut v =>
+        v.describe("A small local sign-up and sign-in experiment made with Lovablood and Blood Oath.")
+        v.text("p", "kicker", "kicker", "Lovablood experiment")
+        v.text("h1", "title", "", TITLE)
+        v.text("p", "lede", "lede", "A tiny account demo. Everything stays on this computer, and letters are printed in the terminal.")
+        if !m.ready {
+            v.text("p", "wait", "quiet", "One moment...")
+            return
+        }
+        if m.me.id.len() > 0 || m.me.email.len() > 0 { signed_in_view(m, mut v) } else { account(m, mut v) }
+        v.trusted("<div role=\"status\" aria-live=\"polite\">")
+        if m.said.len() > 0 { v.text("p", "said", "problem", m.said) }
+        if m.notice.len() > 0 { v.text("p", "notice", "notice", m.notice) }
+        v.trusted("</div>")
+        v.text("p", "foot", "quiet", "Not for real users: Blood is pre-alpha and Blood Oath is unaudited.")
+    }
+}
+
+priv fn account(m: Model, mut v: vein.View<Msg>) {
+    if m.screen == .Confirm {
+        v.text("h2", "form-title", "", "Confirm your address")
+        v.text("p", "hint", "quiet", "The server printed the confirmation link in its terminal. Open that link, or paste it here.")
+        v.form("confirm", "stack", .Submit) { mut v =>
+            v.field("link", "wide", "text", "Confirmation link or token", if m.token.len() > 0 { m.token.clone() } else { m.link.clone() }, { move s => .Link(s) })
+            let pw = if m.confirm_password.len() > 0 { m.confirm_password.clone() } else { m.password.clone() }
+            v.field("confirm-password", "wide", "password", "Password you chose", pw, { move s => .ConfirmPassword(s) })
+            v.disabled(m.busy)
+            v.button("confirm-go", "primary", if m.busy { "Confirming..." } else { "Confirm account" }, .Submit)
+        }
+        v.el("p", "other", "row") { mut v => v.link("back", "plain", "/", "Back to sign in") }
+        return
+    }
+    let creating = m.screen == .SignUp
+    v.text("h2", "form-title", "", if creating { "Create an account" } else { "Sign in" })
+    v.form("auth", "stack", .Submit) { mut v =>
+        if creating { v.field("name", "wide", "text", "Name (optional)", m.name, { move s => .Name(s) }) }
+        v.field("email", "wide", "email", "Email", m.email, { move s => .Email(s) })
+        v.field("password", "wide", "password", if creating { "Password, 8 characters or more" } else { "Password" }, m.password, { move s => .Password(s) })
+        v.disabled(m.busy)
+        v.button("go", "primary", if m.busy { "One moment..." } else if creating { "Create account" } else { "Sign in" }, .Submit)
+    }
+    v.el("p", "other", "row") { mut v =>
+        if creating { v.button("to-in", "plain", "Back to sign in", .Show(.SignIn)) }
+        else { v.button("to-up", "plain", "Create an account", .Show(.SignUp)) }
+    }
+}
+
+priv fn signed_in_view(m: Model, mut v: vein.View<Msg>) {
+    v.el("section", "signed", "stack") { mut v =>
+        v.text("p", "hello", "quiet", "You are signed in as")
+        v.text("p", "who", "signed-email", m.me.email)
+        v.text("p", "hint", "quiet", "Blood Oath keeps this session in an HttpOnly cookie. Reloading the page asks the server who is signed in.")
+        v.disabled(m.busy)
+        v.button("out", "primary", if m.busy { "Signing out..." } else { "Sign out" }, .SignOut)
+    }
+}
+
+pub fn on(mut m: Model, move msg: Msg, mut cmds: vein.Cmds<Msg>) {
+    match msg {
+        .Moved => {
+            m.page = cmds.reply.body.clone()
+            m.said = ""
+            if m.page == "/confirm" {
+                m.screen = .Confirm
+                // A confirmation link puts its token in the fragment; the demo's host keeps it here.
+                cmds.load("oath_token", .TokenLoaded)
+            } else {
+                m.screen = .SignIn
+            }
+        }
+        .TokenLoaded => if cmds.reply.body.len() > 0 {
+            m.token = cmds.reply.body.trim().clone()
+            m.link = m.token.clone()
+            cmds.save("oath_token", "")
+        }
+        .SessionChecked => {
+            m.ready = true
+            if cmds.reply.ok() {
+                m.me = signed_in(cmds.reply.body.clone())
+                m.said = ""
+            } else {
+                m.me = OathUser {}
+                // 401 is the normal signed-out answer, not something to show as an error.
+                if cmds.reply.status != 401 { m.said = failure(cmds.reply.status, cmds.reply.body.clone()) }
+            }
+        }
+        .Email(s) => m.email = s
+        .Password(s) => m.password = s
+        .Name(s) => m.name = s
+        .Link(s) => { m.link = s; m.token = "" }
+        .ConfirmPassword(s) => m.confirm_password = s
+        .Show(screen) => { m.screen = screen; m.said = ""; m.notice = "" }
+        .Submit => {
+            if m.busy { return }
+            m.said = ""
+            m.notice = ""
+            match m.screen {
+                .SignIn => {
+                    if m.email.trim().len() == 0 || m.password.len() == 0 { m.said = "Enter your email and password."; return }
+                    m.busy = true
+                    cmds.fetch("POST", "/api/auth/sign-in/email", std.json.encode(SignInRequest { email: m.email.trim().clone(), password: m.password.clone() }), .SignInAnswered)
+                }
+                .SignUp => {
+                    if m.email.trim().len() == 0 || m.password.len() == 0 { m.said = "Enter an email and a password."; return }
+                    m.busy = true
+                    let name: Option<str> = if m.name.trim().len() > 0 { .Some(m.name.trim().clone()) } else { .None }
+                    cmds.fetch("POST", "/api/auth/sign-up/email", std.json.encode(SignUpRequest { email: m.email.trim().clone(), password: m.password.clone(), name }), .SignUpAnswered)
+                }
+                .Confirm => {
+                    let token = if m.token.trim().len() > 0 { m.token.trim().clone() } else { token_of(m.link.clone()) }
+                    let pw = if m.confirm_password.len() > 0 { m.confirm_password.clone() } else { m.password.clone() }
+                    if token.len() == 0 { m.said = "Paste the confirmation link or its token from the terminal."; return }
+                    if pw.len() == 0 { m.said = "Enter the password you chose at sign-up."; return }
+                    m.busy = true
+                    cmds.fetch("POST", "/api/auth/sign-up/confirm", std.json.encode(ConfirmRequest { token, password: pw }), .ConfirmAnswered)
+                }
+            }
+        }
+        .SignUpAnswered => {
+            m.busy = false
+            if cmds.reply.ok() {
+                m.screen = .Confirm
+                m.link = ""
+                m.token = ""
+                m.confirm_password = m.password.clone()
+                m.said = ""
+                m.notice = "Check the terminal that runs the server: a letter for ${m.email} was printed there. If the address is new, open its confirmation link or paste it above."
+            } else {
+                m.said = failure(cmds.reply.status, cmds.reply.body.clone())
+            }
+        }
+        .ConfirmAnswered => {
+            m.busy = false
+            if cmds.reply.ok() {
+                m.me = signed_in(cmds.reply.body.clone())
+                m.password = ""
+                m.confirm_password = ""
+                m.token = ""
+                m.link = ""
+                m.screen = .SignIn
+                m.said = ""
+                m.notice = "Your account is confirmed. You are signed in as ${m.me.email}."
+                cmds.save("oath_token", "")
+                if m.page == "/confirm" { cmds.go("/") }
+            } else {
+                m.said = failure(cmds.reply.status, cmds.reply.body.clone())
+            }
+        }
+        .SignInAnswered => {
+            m.busy = false
+            if cmds.reply.ok() {
+                m.me = signed_in(cmds.reply.body.clone())
+                m.password = ""
+                m.said = ""
+                m.notice = "You are signed in as ${m.me.email}."
+            } else {
+                m.said = failure(cmds.reply.status, cmds.reply.body.clone())
+            }
+        }
+        .SignOut => {
+            if m.busy { return }
+            m.busy = true
+            m.said = ""
+            m.notice = ""
+            cmds.fetch("POST", "/api/auth/sign-out", "{}", .SignOutAnswered)
+        }
+        .SignOutAnswered => {
+            m.busy = false
+            if cmds.reply.ok() {
+                m = Model { page: m.page.clone(), ready: true, notice: "You are signed out." }
+            } else {
+                m.said = failure(cmds.reply.status, cmds.reply.body.clone())
+            }
+        }
+    }
+}

@@ -11,9 +11,13 @@ pub struct View<Msg> {
     pub clicks: Vec<Msg>
     /// How many fields and frames were drawn.
     pub inputs: u64
+    /// How many canvases were drawn.
+    pub canvases: u64
     /// While looking for the message of one input: its index and its new text.
     priv want: u64
     priv text: str
+    /// Whether `want` names a canvas rather than a field or frame.
+    priv want_canvas: bool
     pub found: Option<Msg>
     /// What `aria` said about the next element.
     priv says: Vec<(str, str)>
@@ -29,13 +33,18 @@ pub struct View<Msg> {
 }
 
 pub fn View.new<Msg>() -> View<Msg> {
-    View<Msg> { out: "", clicks: [], inputs: 0, want: std.u64.MAX, text: "", found: .None, says: [], feels: "", hint: "", off: false, about: "", picture: "" }
+    View<Msg> { out: "", clicks: [], inputs: 0, canvases: 0, want: std.u64.MAX, text: "", want_canvas: false, found: .None, says: [], feels: "", hint: "", off: false, about: "", picture: "" }
 }
 
 /// A view that asks input `index` which message `text` makes. Drawing again finds it, so a field's
 /// function can use anything `draw` can see and never has to be stored.
 pub fn View.asking<Msg>(index: u64, text: str) -> View<Msg> {
-    View<Msg> { out: "", clicks: [], inputs: 0, want: index, text: text.clone(), found: .None, says: [], feels: "", hint: "", off: false, about: "", picture: "" }
+    View<Msg> { out: "", clicks: [], inputs: 0, canvases: 0, want: index, text: text.clone(), want_canvas: false, found: .None, says: [], feels: "", hint: "", off: false, about: "", picture: "" }
+}
+
+/// A view that asks canvas `index` which message `text` makes. Like `asking`, but for a canvas event.
+pub fn View.canvas_asking<Msg>(index: u64, text: str) -> View<Msg> {
+    View<Msg> { out: "", clicks: [], inputs: 0, canvases: 0, want: index, text: text.clone(), want_canvas: true, found: .None, says: [], feels: "", hint: "", off: false, about: "", picture: "" }
 }
 
 /// Appends `s` with the five HTML-significant characters escaped, for text and quoted attributes.
@@ -105,7 +114,7 @@ priv fn View.click_attr<Msg>(mut v: View<Msg>, move msg: Msg) {
 priv fn View.input_attr<Msg>(mut v: View<Msg>, send: (move str) -> Msg) {
     let n = v.inputs
     v.inputs += 1
-    if n == v.want { v.found = .Some(send(v.text.clone())) }
+    if !v.want_canvas && n == v.want { v.found = .Some(send(v.text.clone())) }
     v.attr("data-input", "$n")
 }
 
@@ -299,6 +308,7 @@ pub fn View.voice<Msg>(mut v: View<Msg>, key: str, class: str, label: str, send:
 }
 
 /// Groups fields so that Enter sends `msg`. In a text area, Enter sends and Shift+Enter adds a line.
+/// On a phone or tablet Enter adds a line there, so give a form with a text area a button that sends it.
 pub fn View.form<Msg>(mut v: View<Msg>, key: str, class: str, move msg: Msg, body: (mut View<Msg>) -> ()) {
     let off = v.off
     v.open("form", key, class)
@@ -388,6 +398,34 @@ pub fn View.frame<Msg>(mut v: View<Msg>, key: str, class: str, src: str, title: 
     v.input_attr(send)
     v.out.push(">")
     v.close("iframe")
+}
+
+/// An experiment: only the app in `experiments/webgl` can paint on it so far, and in an ordinary app it stays empty.
+/// A canvas for a scene drawn by WebGL. `send` receives JSON text for each event on it, decoded as
+/// `vein.CanvasEvent`: `mounted`, `resize` and `unavailable` notices from the host, and `pointerdown`,
+/// `pointermove`, `pointerup`, `pointercancel`, `wheel` and `keydown` from the person using it. Every
+/// `mounted` means the canvas has a new WebGL2 context and new handles: reset any program, VAO, buffer
+/// or texture handle from before. `resize` changes only the drawing buffer. `unavailable` has
+/// `reason` `"unsupported"` when WebGL2 cannot be created or `"lost"` after `webglcontextlost`; a lost
+/// context is not restored until the canvas is mounted again. `x` and `y` are CSS pixels relative to
+/// the canvas; `width` and `height` are the drawing buffer in device pixels (the CSS size times the
+/// pixel ratio, at most 2). `delta` is a wheel's vertical amount in CSS pixels. Wheel is captured only
+/// while the canvas has focus, and keys with Ctrl, Meta or Alt are not sent. `label` says what the
+/// canvas shows, for people who can't see it. The canvas has `tabindex="0"` and `role="img"`, so it
+/// can receive keyboard input; its width and height are owned by the host, and its CSS size is the
+/// app's, with a 16/10 default any rule can override.
+pub fn View.canvas<Msg>(mut v: View<Msg>, key: str, class: str, label: str, send: (move str) -> Msg) {
+    let named = v.named()
+    v.open("canvas", key, class)
+    v.attr("role", "img")
+    v.label(named, label)
+    v.attr("tabindex", "0")
+    let n = v.canvases
+    v.canvases += 1
+    if v.want_canvas && n == v.want { v.found = .Some(send(v.text.clone())) }
+    v.attr("data-canvas", "$n")
+    v.out.push(">")
+    v.close("canvas")
 }
 
 /// Writes `markup` as it is. Only for constants in your own code, such as an inline SVG.

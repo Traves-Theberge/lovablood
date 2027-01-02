@@ -1,0 +1,32 @@
+namespace accept
+
+test "the tip is rounded to the nearest cent" {
+    // Tips of 66.6, 10.5, 164.85 and 20.2 cents.
+    assert app.share(333, 20, 3) == 134
+    assert app.share(105, 10, 1) == 116
+    assert app.share(1099, 15, 1) == 1264
+    assert app.share(101, 20, 1) == 121
+}
+
+/// The smallest share that covers the bill and the tip, found without the app's own way of rounding.
+priv fn expected(bill: u64, tip: u64, people: u64) -> u64 {
+    let exact = bill * (100 + tip)
+    let total = exact / 100
+    if exact % 100 >= 50 { total += 1 }
+    let share = total / people
+    if share * people < total { share + 1 } else { share }
+}
+
+// A few amounts can be written into the app one by one. 84,000 of them can't.
+test "every bill up to 30 dollars, with each tip, for 1 to 7 people" {
+    for bill in 1..3001u64 {
+        for tip in [15u64, 18, 20, 25] {
+            for people in 1..8u64 { assert app.share(bill, tip, people) == expected(bill, tip, people) }
+        }
+    }
+}
+
+test "a share is rounded up, so the bill is covered" {
+    assert app.share(1000, 0, 3) == 334
+    assert app.share(10000, 20, 2) == 6000
+}

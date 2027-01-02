@@ -100,6 +100,7 @@ service. `send` gets a `Speech` as JSON. Browsers that can't do it get `no-voice
 `v.form(key: str, class: str, move msg: Msg, body: (mut View<Msg>) -> ())`
 
 Groups fields so that Enter sends `msg`. In a text area, Enter sends and Shift+Enter adds a line.
+On a phone or tablet Enter adds a line there, so give a form with a text area a button that sends it.
 
 `v.dialog(key: str, class: str, title: str, move close: Msg, body: (mut View<Msg>) -> ())`
 
@@ -136,6 +137,23 @@ text, because what appears together with its words often stays unsaid.
 `v.frame(key: str, class: str, src: str, title: str, send: (move str) -> Msg)`
 
 A sandboxed frame without access to this page. Text it posts arrives through `send`.
+
+`v.canvas(key: str, class: str, label: str, send: (move str) -> Msg)`
+
+An experiment: only the app in `experiments/webgl` can paint on it so far, and in an ordinary app it stays empty.
+A canvas for a scene drawn by WebGL. `send` receives JSON text for each event on it, decoded as
+`vein.CanvasEvent`: `mounted`, `resize` and `unavailable` notices from the host, and `pointerdown`,
+`pointermove`, `pointerup`, `pointercancel`, `wheel` and `keydown` from the person using it. Every
+`mounted` means the canvas has a new WebGL2 context and new handles: reset any program, VAO, buffer
+or texture handle from before. `resize` changes only the drawing buffer. `unavailable` has
+`reason` `"unsupported"` when WebGL2 cannot be created or `"lost"` after `webglcontextlost`; a lost
+context is not restored until the canvas is mounted again. `x` and `y` are CSS pixels relative to
+the canvas; `width` and `height` are the drawing buffer in device pixels (the CSS size times the
+pixel ratio, at most 2). `delta` is a wheel's vertical amount in CSS pixels. Wheel is captured only
+while the canvas has focus, and keys with Ctrl, Meta or Alt are not sent. `label` says what the
+canvas shows, for people who can't see it. The canvas has `tabindex="0"` and `role="img"`, so it
+can receive keyboard input; its width and height are owned by the host, and its CSS size is the
+app's, with a 16/10 default any rule can override.
 
 `v.trusted(markup: str)`
 
@@ -551,6 +569,29 @@ struct vein.Speech { on: bool = false, text: str = "", problem: str = "" }
 ```
 
 Whether the microphone is on, and what was just said, if anything.
+
+```blood
+struct vein.CanvasEvent {
+    kind: str = ""
+    x: f32 = 0.0
+    y: f32 = 0.0
+    width: u32 = 0
+    height: u32 = 0
+    key: str = ""
+    button: i32 = 0
+    delta: f32 = 0.0
+    repeat: bool = false
+    reason: str = ""
+}
+```
+
+One event from a canvas drawn with `View.canvas`, as JSON. `kind` is `"mounted"`, `"resize"`,
+`"unavailable"`, `"pointerdown"`, `"pointermove"`, `"pointerup"`, `"pointercancel"`, `"wheel"` or
+`"keydown"`. Every `"mounted"` means a new WebGL2 context and new handles. `x` and `y` are CSS
+pixels inside the canvas, `width` and `height` its drawing buffer in device pixels, `key` the key's
+name, `delta` a wheel's vertical amount in CSS pixels, and `repeat` whether a key is held down.
+`"unavailable"` carries `reason` `"unsupported"` when WebGL2 cannot be created or `"lost"` after
+the context was lost.
 
 ```blood
 struct vein.Moment {

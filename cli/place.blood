@@ -17,7 +17,7 @@ priv fn drawings() -> veintap.index.Dialect {
         veintap.index.Drawing { name: "text", key: 1 }
     ]
     for name in ["press", "form", "dialog", "popup"] { all.push(veintap.index.Drawing { name: name.clone(), nests: true }) }
-    for name in ["button", "hold", "toggle", "link", "image", "field", "area", "select", "files", "voice", "status", "divider", "tips", "frame"] { all.push(veintap.index.Drawing { name: name.clone() }) }
+    for name in ["button", "hold", "toggle", "link", "image", "field", "area", "select", "files", "voice", "status", "divider", "tips", "frame", "canvas"] { all.push(veintap.index.Drawing { name: name.clone() }) }
     veintap.index.Dialect { view: "vein.View", drawings: all }
 }
 

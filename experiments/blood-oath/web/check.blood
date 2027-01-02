@@ -1,0 +1,11 @@
+/// Answers one question for Lovablood's preview: the app's own check of a row. A preview has no server of its own, so
+/// this is built as a small program and runs in the sandbox. A published app's server does the same itself.
+namespace web.check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ask = std.sys.Stdio.read_all_bytes(10_000_000) catch { _ => return 1 }
+        std.sys.Stdio.write_out(app.data().decided(std.text.from_utf8_lossy(ask.view_of()))) catch { _ => return 1 }
+        0
+    }
+}

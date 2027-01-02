@@ -1,0 +1,136 @@
+/// What an event has to bring before anyone reads it, and how little it can do then.
+namespace heart
+
+const HOOK: str = "whsec_only_a_test"
+const SAYS: str = "{\"id\":\"evt_1\",\"data\":{\"object\":{\"id\":\"cs_1\"}}}"
+/// When `SAYS` was signed, and its signature, made with `openssl dgst -sha256 -hmac`.
+const SIGNED_AT: u64 = 1798765432
+const SIGNATURE: str = "5573e88a2a741f849bb85125db8e44e9d2caa2b9c27aebe12493cbfb739bbab9"
+
+priv fn repeated(byte: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..n { out.push(byte) }
+    out
+}
+
+test "Blood's HMAC gives what RFC 4231 says" {
+    let counted: Vec<u8> = []
+    for i in 1..26u64 { counted.push(i.to_u8()) }
+    // https://www.rfc-editor.org/rfc/rfc4231, test cases 1 to 4, 6 and 7.
+    let cases: Vec<(Vec<u8>, Vec<u8>, str)> = [
+        (repeated(0x0b, 20), std.bytes.of_str("Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        (std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        (repeated(0xaa, 20), repeated(0xdd, 50), "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+        (counted, repeated(0xcd, 50), "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+        (repeated(0xaa, 131), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+        (repeated(0xaa, 131), std.bytes.of_str("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."), "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+    ]
+    for c in cases {
+        // In pieces too, which is how a signature is checked.
+        let mac = std.crypto.HmacSha256.new(c.0.view_of())
+        mac.update(c.1[0..3])
+        mac.update(c.1[3..c.1.len()])
+        assert std.enc.hex_32(mac.finish()) == c.2 && std.enc.hex_32(std.crypto.hmac_sha256(c.0.view_of(), c.1.view_of())) == c.2
+    }
+}
+
+test "a signature counts when it fits this body, this secret and this time" {
+    let body = std.bytes.of_str(SAYS)
+    let other = "0".repeat(64)
+    let fine: Vec<str> = [
+        "t=$SIGNED_AT,v1=$SIGNATURE"
+        // While a secret is replaced there are two, in any order, beside parts that say nothing.
+        "t=$SIGNED_AT,v1=$other,v1=$SIGNATURE,v0=$other,secret=whsec_****,destination=we_1,payload=a25aefc6"
+        "payload=a25aefc6,v1=$SIGNATURE,v1=$other,t=$SIGNED_AT"
+    ]
+    for h in fine { assert is_signed(HOOK, h, body, SIGNED_AT + 20) }
+    let wrong: Vec<str> = [
+        "", ",,=,", "t=$SIGNED_AT", "v1=$SIGNATURE", "t=,v1=$SIGNATURE", "t=x,v1=$SIGNATURE", "t=$SIGNED_AT,v1=", "t=$SIGNED_AT,v1=$other"
+        // Only v1 is a signature, and all of it counts.
+        "t=$SIGNED_AT,v0=$SIGNATURE", "t=$SIGNED_AT,v2=$SIGNATURE", "t=$SIGNED_AT,v1=${SIGNATURE[0..63]}", "t=$SIGNED_AT,v1=${SIGNATURE}0"
+        // The time is signed as well.
+        "t=${SIGNED_AT + 1},v1=$SIGNATURE", "t=0$SIGNED_AT,v1=$SIGNATURE"
+    ]
+    for h in wrong { assert !is_signed(HOOK, h, body, SIGNED_AT) }
+    assert !is_signed("whsec_another_one", fine[0], body, SIGNED_AT) && !is_signed("", fine[0], body, SIGNED_AT)
+    assert !is_signed(HOOK, fine[0], std.bytes.of_str("$SAYS "), SIGNED_AT)
+    // Five minutes either way, and no more.
+    assert is_signed(HOOK, fine[0], body, SIGNED_AT + 300) && is_signed(HOOK, fine[0], body, SIGNED_AT - 300)
+    assert !is_signed(HOOK, fine[0], body, SIGNED_AT + 301) && !is_signed(HOOK, fine[0], body, SIGNED_AT - 301)
+}
+
+priv fn found(s: State, ids: Vec<str>) -> str { if order_with(s, ids) is .Some(r) { r.id.clone() } else { "" } }
+
+test "an event leads to the order whose checkout, payment or subscription it names" {
+    let cases: Vec<(str, str)> = [
+        ("{\"data\":{\"object\":{\"id\":\"cs_1\",\"payment_intent\":\"pi_1\",\"subscription\":null}}}", "cs_1 pi_1")
+        ("{\"data\":{\"object\":{\"id\":\"ch_1\",\"payment_intent\":\"pi_1\",\"refunded\":true}}}", "pi_1")
+        ("{\"data\":{\"object\":{\"id\":\"re_1\",\"payment_intent\":{\"id\":\"pi_1\"}}}}", "pi_1")
+        ("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"canceled\"}}}", "sub_1")
+        ("{\"data\":{\"object\":{\"id\":\"cus_1\"}}}", ""), ("{\"data\":{\"object\":{\"id\":7}}}", ""), ("{\"data\":[]}", ""), ("[]", "")
+    ]
+    for c in cases { assert std.text.join(named_in(std.json.decode<std.json.Value>(c.0)?), " ") == c.1 }
+    let one = sold("one", "paid", "once", 5, 5)
+    let two = sold("two", "paid", "once", 5, 5)
+    two.body = two.body.replace("cs_1", "cs_12").replace("\"trial\"", "\"behind\":\"pi_2\",\"note\":\"cs_9\",\"trial\"")
+    let s = State { shelves: [Shelf { name: "_orders", rows: [one, two] }] }
+    assert found(s, ["cs_1"]) == "one" && found(s, ["cs_12"]) == "two" && found(s, ["pi_2"]) == "two"
+    // A number that only starts alike, and one that a buyer wrote into a note.
+    assert found(s, ["cs_"]) == "" && found(s, ["pi_"]) == "" && found(s, ["cs_9"]) == "" && found(s, []) == ""
+}
+
+test "an answer to an older question never replaces a newer one" {
+    let o = order_in(sold("one", "paid", "once", 5, 1000)) ?? fail std.Malformed { at: 0 }
+    let back = std.json.decode<std.json.Value>("{\"status\":\"complete\",\"payment_status\":\"paid\",\"payment_intent\":{\"id\":\"pi_1\",\"latest_charge\":{\"refunded\":true,\"amount_refunded\":1800}}}")?
+    assert with_answer(o, back, 999) is .None && with_refusal(o, true, 999) is .None
+    let next = with_answer(o, back, 1001) ?? fail std.Malformed { at: 0 }
+    assert next.state == "refunded" && next.refunded == 1800 && next.behind == "pi_1" && next.checked == 1001
+    // A refusal says nothing about the payment.
+    let blind = with_refusal(next, true, 1002) ?? fail std.Malformed { at: 0 }
+    assert blind.blind && blind.state == "refunded" && blind.behind == "pi_1"
+}
+
+/// The header that Stripe would send now.
+priv fn signed_now(body: str) -> str needs { std.sys.Clock } {
+    let t = now_ms() / 1000
+    "t=$t,v1=${std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(HOOK), std.bytes.of_str("$t.$body")))}"
+}
+
+priv fn post_event(db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules, header: str, body: str) -> u64 needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    hear(db, on, header, std.bytes.of_str(body)).status
+}
+
+priv fn on_record(db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules) -> Heard needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    std.json.decode<Heard>(said(manage(db, on, "{\"op\":\"events\"}"))) ?? Heard {}
+}
+
+test "the first signed event is on record, and nothing else is" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = Rules { data: vein.Data {}, public: true, pay: Pay { hook: HOOK } }
+        assert post_event(db, Rules { data: vein.Data {}, public: true }, signed_now(SAYS), SAYS) == 404
+        assert post_event(db, on, "", SAYS) == 400 && post_event(db, on, signed_now("{}"), SAYS) == 400
+        let long = "\"${"x".repeat(MAX_EVENT)}\""
+        assert post_event(db, on, signed_now(long), long) == 413
+        assert on_record(db, on).on && !on_record(db, on).ever && look(db, { s => s.seq })? == 0
+        // It is about nobody's order here, and one entry is enough for both.
+        assert post_event(db, on, signed_now(SAYS), SAYS) == 200 && post_event(db, on, signed_now(SAYS), SAYS) == 200
+        assert on_record(db, on).ever && look(db, { s => s.seq })? == 1
+        assert post_event(db, on, signed_now("no JSON"), "no JSON") == 400
+        assert !on_record(db, Rules { data: vein.Data {} }).on
+        // Two events wait for Stripe already. The next one can come again.
+        bought(db, "one", "", "book", "paid", false, 1000)?
+        std.sync.Shared.with_mutex(db, { mut s => s.asking = ASKING })
+        assert post_event(db, on, signed_now(SAYS), SAYS) == 503
+        std.sync.Shared.with_mutex(db, { mut s => s.asking = 0 })
+        // Without a key there is nobody to ask. A seventh event about one order within a minute has to wait.
+        for _i in 0..6u64 { assert post_event(db, on, signed_now(SAYS), SAYS) == 200 }
+        assert post_event(db, on, signed_now(SAYS), SAYS) == 503
+        assert look(db, { s => s.asking })? == 0
+        }
+    }
+}

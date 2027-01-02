@@ -1,0 +1,69 @@
+/// Times on a clock somewhere. Blood has no time zones, so the system's `date` and its zone files answer.
+/// Lovablood's own automations use this too.
+namespace heart
+
+/// Whether this computer has the rules of `zone`. Without them `date` would silently use UTC.
+pub fn knows_zone(zone: str) -> bool needs { std.sys.Fs } {
+    if !vein.valid_zone(zone) { return false }
+    let b = std.sys.Fs.read("/usr/share/zoneinfo/$zone") catch { _ => return false }
+    b.len() > 4 && b[0] == 'T' && b[1] == 'Z' && b[2] == 'i' && b[3] == 'f'
+}
+
+/// Names that browsers still give, and the newer ones that every system has. Ubuntu keeps the old ones
+/// in a package of their own.
+pub const RENAMED: Vec<(str, str)> = [
+    ("Africa/Asmera", "Africa/Asmara"), ("America/Buenos_Aires", "America/Argentina/Buenos_Aires")
+    ("America/Catamarca", "America/Argentina/Catamarca"), ("America/Coral_Harbour", "America/Atikokan")
+    ("America/Cordoba", "America/Argentina/Cordoba"), ("America/Godthab", "America/Nuuk")
+    ("America/Indianapolis", "America/Indiana/Indianapolis"), ("America/Jujuy", "America/Argentina/Jujuy")
+    ("America/Louisville", "America/Kentucky/Louisville"), ("America/Mendoza", "America/Argentina/Mendoza")
+    ("Asia/Calcutta", "Asia/Kolkata"), ("Asia/Katmandu", "Asia/Kathmandu"), ("Asia/Rangoon", "Asia/Yangon")
+    ("Asia/Saigon", "Asia/Ho_Chi_Minh"), ("Atlantic/Faeroe", "Atlantic/Faroe"), ("Europe/Kiev", "Europe/Kyiv")
+    ("Pacific/Enderbury", "Pacific/Kanton"), ("Pacific/Ponape", "Pacific/Pohnpei"), ("Pacific/Truk", "Pacific/Chuuk")
+]
+
+/// The newer name of a renamed zone, and any other name as it is.
+pub fn newer_zone(zone: str) -> str {
+    for r in RENAMED { if r.0 == zone { return r.1.clone() } }
+    zone.clone()
+}
+
+/// How many seconds `zone` is ahead of UTC at `at`, in seconds since 1970. `date` is asked first as Linux
+/// spells the question and then as macOS does.
+pub fn offset(zone: str, at: i64) -> Option<i64> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["sh", "-c", "TZ=\"$$1\" date -d \"@$$2\" +%z 2>/dev/null || TZ=\"$$1\" date -r \"$$2\" +%z", "sh", zone.clone(), "$at"])
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd.stdout = .Capture
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    let z = o.stdout.trim()
+    if !(o.status == std.sys.Exit.Code { code: 0 }) || z.len() != 5 { return .None }
+    let ahead = (std.num.parse_i64(z[1..3]) ?? return .None) * 3600 + (std.num.parse_i64(z[3..5]) ?? return .None) * 60
+    .Some(if z.starts_with("-") { 0 - ahead } else { ahead })
+}
+
+/// When a clock in `zone` shows `local`, which is counted as if the clock were in UTC. A time that
+/// happens twice, as clocks go back, means the first. One that is skipped, as they go forward, means as
+/// much later as was skipped: 2:30 becomes 3:30.
+priv fn moment(zone: str, local: i64) -> Option<i64> needs { std.sys.Process } {
+    let before = offset(zone, local - 86_400)?
+    let later = offset(zone, local + 86_400)?
+    if before != later && offset(zone, local - before)? != before && offset(zone, local - later)? == later { return .Some(local - later) }
+    .Some(local - before)
+}
+
+/// The first time after `now` that a clock in `zone` shows `at`, on `day` or on any day when that is empty.
+/// Times are in milliseconds since 1970.
+pub fn next_time(at: str, day: str, zone: str, now: u64) -> Option<u64> needs { std.sys.Process } {
+    let minutes = vein.minutes_of(at)?
+    let seconds = (now / 1000).to_i64()
+    let today = (seconds + offset(zone, seconds)?) / 86_400
+    // Eight days, because today's time may be over.
+    for i in 0..8i64 {
+        let date = today + i
+        // 1970 began on a Thursday.
+        if day.len() > 0 && vein.WEEKDAYS[((date + 3) % 7).to_u64()] != day { continue }
+        let then = moment(zone, date * 86_400 + minutes.to_i64() * 60)?.to_u64() * 1000
+        if then > now { return .Some(then) }
+    }
+    .None
+}

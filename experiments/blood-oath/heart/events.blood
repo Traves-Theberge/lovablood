@@ -1,0 +1,109 @@
+/// Stripe's events. An event is only a reason to ask Stripe about one order of this app: what it says
+/// about a payment is never used. So one that comes twice, late or in the wrong order does no harm.
+///
+/// The address is open to anyone, so nothing in a request is read before its signature is checked, as
+/// https://docs.stripe.com/webhooks#verify-manually says.
+namespace heart
+
+/// Longer than any event that this app needs. The server refuses more before it holds it.
+pub const MAX_EVENT: u64 = 64_000
+/// How far the time of a signature may be from this server's clock, as in Stripe's own libraries.
+const RECENT_S: u64 = 300
+/// How many events may wait for Stripe's answer at once, and for how many seconds each. The other
+/// threads of the server stay free for people.
+const ASKING: u64 = 2
+const ANSWER_S: u64 = 5
+/// An arrival is written down again only after this long.
+const MARK_MS: u64 = 600_000
+
+/// What the Payments screen shows: whether the server has a signing secret, whether an event ever
+/// arrived, and how long ago the newest one on record did.
+@derive(std.Json)
+pub struct Heard { pub on: bool = false, pub ever: bool = false, pub ago: u64 = 0 }
+
+/// Whether `body` was signed with `secret` not long before or after `now`, in seconds. While a secret
+/// is being replaced there is a signature for each, and one that fits is enough. Only `v1` counts, and
+/// parts that this doesn't know are left alone.
+pub fn is_signed(secret: str, header: str, body: Vec<u8>, now: u64) -> bool {
+    let (time, signatures) = ("", Vec<str>.new())
+    for part in header.split(",") {
+        let pair = part.trim().splitn("=", 2)
+        if pair.len() < 2 { continue }
+        if pair[0] == "t" { time = pair[1].clone() }
+        if pair[0] == "v1" { signatures.push(pair[1].clone()) }
+    }
+    let at = std.num.parse_u64(time) ?? return false
+    if secret.len() == 0 || signatures.len() == 0 { return false }
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    mac.update(std.bytes.of_str("$time."))
+    mac.update(body.view_of())
+    let expected = std.enc.hex_32(mac.finish())
+    let fits = false
+    for s in signatures { if std.crypto.ct_eq(std.bytes.of_str(s), std.bytes.of_str(expected)) { fits = true } }
+    fits && std.u64.saturating_sub(now, at) <= RECENT_S && std.u64.saturating_sub(at, now) <= RECENT_S
+}
+
+/// The numbers in an event that can lead to an order: a checkout's, a payment's or a subscription's.
+/// A refund and a charge name their payment.
+pub fn named_in(event: std.json.Value) -> Vec<str> {
+    let about = (event.get("data") ?? std.json.Value.Null).get("object") ?? std.json.Value.Null
+    let out: Vec<str> = []
+    for id in [word(about, "id"), id_of(about, "payment_intent"), id_of(about, "subscription")] {
+        if id.starts_with("cs_") || id.starts_with("pi_") || id.starts_with("sub_") { out.push(id.clone()) }
+    }
+    out
+}
+
+/// The order that one of `ids` belongs to.
+priv fn order_with(s: State, ids: Vec<str>) -> Option<Row> {
+    for r in s.rows("_orders") {
+        // Reading every order takes longer than looking for the number in its text.
+        if !ids.any({ id => r.body.contains(id) }) { continue }
+        let .Some(o) = order_in(r) else { continue }
+        if ids.contains(o.session) || (o.behind.len() > 0 && ids.contains(o.behind)) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Answers a request that says it is from Stripe. Any status but 200 makes Stripe send the event again
+/// later, for up to three days.
+pub fn hear(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, header: str, body: Vec<u8>) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    if rules.pay.hook.len() == 0 { return refuse(404, "This app takes no events.") }
+    if body.len() > MAX_EVENT { return refuse(413, "That is too long.") }
+    if !is_signed(rules.pay.hook, header, body, now_ms() / 1000) { return refuse(400, "That signature isn't valid.") }
+    heard(db, rules, body) catch { Down { .. } => refuse(503, "The data can't be reached right now.") }
+}
+
+priv fn heard(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, body: Vec<u8>) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let event = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(body)) catch { _ => return refuse(400, "That isn't an event.") }
+    note_arrival(db)?
+    // The same Stripe account can sell in other places too.
+    let ids = named_in(event)
+    if ids.len() == 0 { return answer_json("{}") }
+    let .Some(r) = look(db, { s => order_with(s, ids) })? else { return answer_json("{}") }
+    let later = refuse(503, "Too much at once. Send it again later.")
+    let mine = std.sync.Shared.with_mutex(db, { mut s => if s.asking >= ASKING { false } else { s.asking += 1; true } })
+    if !mine { return later }
+    defer std.sync.Shared.with_mutex(db, { mut s => s.asking -= 1 })
+    if !allow(db, "event ${r.id}", 6, 60) || !allow(db, "event", 60, 60) { return later }
+    if settle(db, rules, r, ANSWER_S)? { answer_json("{}") } else { refuse(503, "Stripe didn't answer. Send it again later.") }
+}
+
+/// Writes down that an event arrived.
+priv fn note_arrival(db: std.sync.Shared<std.sync.Mutex<State>>) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let now = now_ms()
+    let _ = change(db, { s =>
+        let last = if s.row("_stripe", "heard") is .Some(r) { r.at } else { 0 }
+        if last + MARK_MS > now { return Plan { reply: answer_json("{}") } }
+        Plan { changes: [Change { table: "_stripe", row: Row { id: "heard", owner: "", at: now, body: "{}" } }], reply: answer_json("{}") }
+    })?
+}
+
+priv fn heard_so_far(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules) -> Reply needs { Bucket, std.sys.Clock } fails { Down } {
+    let last = look(db, { s => s.row("_stripe", "heard") })?
+    let out = Heard { on: rules.pay.hook.len() > 0 }
+    if last is .Some(r) { out.ever = true; out.ago = std.u64.saturating_sub(now_ms(), r.at) }
+    answer_json(std.json.encode(out))
+}

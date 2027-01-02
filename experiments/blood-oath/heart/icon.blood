@@ -1,0 +1,263 @@
+/// The app on a phone's home screen: its icon, and the manifest that a browser reads before it puts
+/// the app there. An iPhone takes a PNG for the icon. SVG works only from Safari 26, so the PNG is
+/// drawn here, from the first letter of the title and the main color of `style.css`.
+namespace heart
+
+/// The sizes that are drawn: 180 for an iPhone, 192 and 512 for Android.
+pub const ICON_SIZES: [u64; 3] = [180, 192, 512]
+/// A picture of the app is its icon when it has this name, is square and has at least this many pixels.
+pub const ICON_PICTURE: str = "icon.png"
+pub const ICON_LEAST: u64 = 192
+
+@derive(Copy, Eq)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8 }
+
+/// `#rrggbb`, and so safe in any text whatever the style said.
+pub fn Color.hex(c: Color) -> str { "#${std.enc.hex_str([c.r, c.g, c.b])}" }
+
+/// The color at the start of `text`, written `#rgb` or `#rrggbb`. How far one can see through it doesn't count.
+priv fn color_of(text: str) -> Option<Color> {
+    let b = std.bytes.of_str(text)
+    if b.len() == 0 || b[0] != '#' { return .None }
+    let d: Vec<u8> = []
+    for i in 1..b.len() { d.push(std.enc.hex_nibble(b[i]) ?? break) }
+    match d.len() {
+        3 | 4 => .Some(Color { r: d[0] * 17, g: d[1] * 17, b: d[2] * 17 })
+        6 | 8 => .Some(Color { r: d[0] * 16 + d[1], g: d[2] * 16 + d[3], b: d[4] * 16 + d[5] })
+        _ => .None
+    }
+}
+
+/// The colors that `css` gives a name, `--accent: #0b5cad`, in their order.
+priv fn named_colors(css: str) -> Vec<(str, Color)> {
+    let out: Vec<(str, Color)> = []
+    for part in css.replace("{", ";").replace("}", ";").split(";") {
+        let p = part.splitn(":", 2)
+        if p.len() == 2 && p[0].trim().starts_with("--") { if color_of(p[1].trim()) is .Some(c) { out.push((p[0].trim(), c)) } }
+    }
+    out
+}
+
+priv fn first_of(list: Vec<(str, Color)>, names: [str]) -> Option<Color> {
+    for n in names { for c in list { if c.0 == n { return .Some(c.1) } } }
+    .None
+}
+
+/// The app's main color. One with a usual name wins, and then the first that isn't a kind of gray.
+pub fn main_color(css: str) -> Color {
+    let all = named_colors(css)
+    if first_of(all, ["--accent", "--primary", "--brand", "--main"]) is .Some(c) { return c }
+    for c in all {
+        let least = std.num.min(c.1.r, std.num.min(c.1.g, c.1.b))
+        let most = std.num.max(c.1.r, std.num.max(c.1.g, c.1.b))
+        if most - least >= 80 { return c.1 }
+    }
+    first_of(all, ["--ink", "--text"]) ?? Color { r: 0x17, g: 0x17, b: 0x17 }
+}
+
+/// What is behind the app while it opens.
+pub fn paper_color(css: str) -> Color {
+    first_of(named_colors(css), ["--paper", "--background", "--bg", "--page"]) ?? Color { r: 255, g: 255, b: 255 }
+}
+
+/// Letters as pen strokes on a grid: x and then y, one character each, `a` for 10. `-` goes straight
+/// from point to point. `~` bends smoothly towards the points between its two ends.
+const STROKES: [str; 36] = [
+    "~30 30 60 65 6a 3a 0a 05 00 30 30", "-02 30 3a", "~02 00 40 70 74 0a|-0a 7a", "~02 00 40 70 75 35|~35 45 85 8a 4a 0a 08"
+    "-6a 60 07 87", "-70 10 05|~05 44 84 8a 4a 0a 08", "~71 60 40 00 05 06 0a 4a 8a 84 44 04 07", "-00 80 3a"
+    "~40 40 70 75 45 15 10 40 40|~45 45 85 8a 4a 0a 05 45 45", "~19 2a 4a 8a 85 84 80 40 00 06 46 86 83"
+    "-0a 40 8a|-17 77", "-0a 00|~00 50 70 75 55 05|~05 55 85 8a 5a 0a", "~82 70 40 00 05 0a 4a 7a 88", "-00 0a|~00 50 80 85 8a 5a 0a"
+    "-70 00 0a 7a|-05 65", "-70 00 0a|-05 65", "~82 70 40 00 05 0a 4a 8a 85|-85 55", "-00 0a|-80 8a|-05 85", "-40 4a", "~70 75 7a 3a 0a 07"
+    "-00 0a|-70 06|-34 7a", "-00 0a 7a", "-0a 00 56 a0 aa", "-0a 00 8a 80", "~40 40 80 85 8a 4a 0a 05 00 40 40", "-00 0a|~00 50 80 86 56 06"
+    "~40 40 80 85 8a 4a 0a 05 00 40 40|-57 8a", "-00 0a|~00 50 80 86 56 06|-46 8a", "~82 70 40 00 05 45 85 8a 4a 1a 08", "-00 80|-40 4a"
+    "~00 05 0a 4a 8a 85 80", "-00 4a 80", "-00 3a 52 7a a0", "-00 8a|-80 0a", "-00 45 80|-45 4a", "-00 80 0a 8a"
+]
+
+/// Letters with a mark, each group after the letter that is drawn for it.
+const MARKED: Vec<(str, str)> = [
+    ("A", "ÀÁÂÃÄÅĀĂĄàáâãäåāăą"), ("C", "ÇĆĈĊČçćĉċč"), ("D", "ĎĐďđ"), ("E", "ÈÉÊËĒĔĖĘĚèéêëēĕėęě"), ("G", "ĜĞĠĢĝğġģ"), ("H", "ĤĦĥħ")
+    ("I", "ÌÍÎÏĨĪĬĮİìíîïĩīĭįı"), ("J", "Ĵĵ"), ("K", "Ķķ"), ("L", "ĹĻĽĿŁĺļľŀł"), ("N", "ÑŃŅŇñńņň"), ("O", "ÒÓÔÕÖØŌŎŐòóôõöøōŏő"), ("R", "ŔŖŘŕŗř")
+    ("S", "ŚŜŞŠȘśŝşšș"), ("T", "ŢŤŦȚţťŧț"), ("U", "ÙÚÛÜŨŪŬŮŰŲùúûüũūŭůűų"), ("W", "Ŵŵ"), ("Y", "ÝŸŶýÿŷ"), ("Z", "ŹŻŽźżž")
+]
+
+/// Which of `STROKES` stands for `title`, or nothing when it begins in an alphabet that isn't there.
+/// Signs and emoji in front don't count.
+pub fn letter_of(title: str) -> Option<u64> {
+    for c in title.chars() {
+        if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+        if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u64() + 10) }
+        if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u64() + 10) }
+        for m in MARKED { for x in m.1.chars() { if x == c { return .Some(std.bytes.of_str(m.0)[0].to_u64() - 55) } } }
+        // Everything else below 0xC0, punctuation, symbols, and what emoji are made of.
+        if c < 0xC0 || (c >= 0x2000 && c < 0x2C00) || (c >= 0x3000 && c < 0x3040) || (c >= 0xFE00 && c < 0xFE10) || c >= 0x1F000 { continue }
+        return .None
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Spot { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct Line { a: Spot, b: Spot }
+
+priv fn between(a: Spot, b: Spot, t: f64) -> Spot { Spot { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// The strokes of one letter as short straight lines.
+priv fn lines_of(letter: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for stroke in letter.split("|") {
+        let p: Vec<Spot> = []
+        for x in stroke[1..stroke.len()].clone().split(" ") {
+            let b = std.bytes.of_str(x)
+            p.push(Spot { x: (std.enc.hex_nibble(b[0]) ?? 0).to_f64(), y: (std.enc.hex_nibble(b[1]) ?? 0).to_f64() })
+        }
+        if stroke.starts_with("-") {
+            for i in 1..p.len() { out.push(Line { a: p[i - 1], b: p[i] }) }
+            continue
+        }
+        let at = p[0]
+        for i in 1..p.len() - 1 {
+            let from = at
+            let to = if i + 2 == p.len() { p[i + 1] } else { between(p[i], p[i + 1], 0.5) }
+            for k in 1..=8u64 {
+                let t = k.to_f64() / 8.0
+                let next = between(between(from, p[i], t), between(p[i], to, t), t)
+                out.push(Line { a: at, b: next })
+                at = next
+            }
+        }
+    }
+    out
+}
+
+/// A mark for a title in another alphabet: dots that mirror each other, always the same for the same title.
+priv fn mark_of(title: str) -> Vec<Line> {
+    let h = std.crypto.sha256(std.bytes.of_str(title))
+    let on: Vec<bool> = []
+    // The middle is always there, so no title gets an empty icon.
+    for i in 0..15u64 { on.push(i == 7 || h[i] % 2 == 1) }
+    let out: Vec<Line> = []
+    for y in 0..5u64 {
+        for x in 0..5u64 {
+            let here = Spot { x: x.to_f64() * 2.5, y: y.to_f64() * 2.5 }
+            if on[std.num.min(x, 4 - x) * 5 + y] { out.push(Line { a: here, b: here }) }
+        }
+    }
+    out
+}
+
+/// How far `p` is from the nearest point of `l`.
+priv fn distance(p: Spot, l: Line) -> f64 {
+    let (dx, dy) = (l.b.x - l.a.x, l.b.y - l.a.y)
+    let long = dx * dx + dy * dy
+    let t = if long > 0.0 { std.f64.clamp(((p.x - l.a.x) * dx + (p.y - l.a.y) * dy) / long, 0.0, 1.0) } else { 0.0 }
+    let q = between(l.a, l.b, t)
+    std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y))
+}
+
+priv fn pixel(at: f64, side: f64) -> u64 { std.f64.floor(std.f64.clamp(at, 0.0, side)).to_u64() }
+
+/// How much of each pixel is covered, from 0 to 255. The strokes stay in the middle 80 percent, which
+/// is what every phone shows when it cuts the icon round.
+priv fn painted(lines: Vec<Line>, size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(size * size, 0)
+    let (left, right, top, bottom) = (99.0f64, 0.0f64, 99.0f64, 0.0f64)
+    for l in lines {
+        for p in [l.a, l.b] {
+            left = std.f64.min(left, p.x)
+            right = std.f64.max(right, p.x)
+            top = std.f64.min(top, p.y)
+            bottom = std.f64.max(bottom, p.y)
+        }
+    }
+    let side = size.to_f64()
+    let unit = side * 0.042
+    let pen = unit * 1.1
+    let (over, down) = (side / 2.0 - (left + right) / 2.0 * unit, side / 2.0 - (top + bottom) / 2.0 * unit)
+    for l in lines {
+        let on = Line { a: Spot { x: over + l.a.x * unit, y: down + l.a.y * unit }, b: Spot { x: over + l.b.x * unit, y: down + l.b.y * unit } }
+        // Only the pixels near this line.
+        for y in pixel(std.f64.min(on.a.y, on.b.y) - pen - 1.0, side)..pixel(std.f64.max(on.a.y, on.b.y) + pen + 2.0, side) {
+            for x in pixel(std.f64.min(on.a.x, on.b.x) - pen - 1.0, side)..pixel(std.f64.max(on.a.x, on.b.x) + pen + 2.0, side) {
+                let d = distance(Spot { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }, on)
+                let much = (std.f64.clamp(pen - d + 0.5, 0.0, 1.0) * 255.0).to_u8()
+                if much > out[y * size + x] { out[y * size + x] = much }
+            }
+        }
+    }
+    out
+}
+
+/// White or nearly black, whichever can be read on `c`.
+priv fn on_color(c: Color) -> Color {
+    // Light adds up by about the square of what a color says.
+    let (r, g, b) = (c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0)
+    if r * r * 0.2126 + g * g * 0.7152 + b * b * 0.0722 < 0.3 { Color { r: 255, g: 255, b: 255 } } else { Color { r: 0x17, g: 0x17, b: 0x17 } }
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_str(name)
+    body.push_bytes(data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(std.hash.crc32(body.view_of()))
+}
+
+priv fn mix(a: u8, b: u8, t: u64) -> u8 { ((a.to_u64() * (255 - t) + b.to_u64() * t) / 255).to_u8() }
+
+/// A square PNG with 256 colors, from `back` for 0 to `front` for 255.
+priv fn png(cover: Vec<u8>, size: u64, back: Color, front: Color) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89, 'P', 'N', 'G', 13, 10, 26, 10])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(size.to_u32())
+    head.push_u32_be(size.to_u32())
+    head.push_bytes([8, 3, 0, 0, 0])
+    chunk(mut out, "IHDR", head.view_of())
+    let colors: Vec<u8> = []
+    for t in 0..256u64 {
+        colors.push(mix(back.r, front.r, t))
+        colors.push(mix(back.g, front.g, t))
+        colors.push(mix(back.b, front.b, t))
+    }
+    chunk(mut out, "PLTE", colors.view_of())
+    let rows = std.bytes.Bytes.with_capacity(size * (size + 1))
+    for y in 0..size {
+        rows.push_byte(0)
+        rows.push_bytes(cover.view_of()[y * size..(y + 1) * size])
+    }
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(rows.view_of()))
+    chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The icon of an app without a picture for it. The color goes to the edges, because each phone cuts its own corners.
+pub fn draw_icon(title: str, color: Color, size: u64) -> Vec<u8> {
+    let lines = if letter_of(title) is .Some(n) { lines_of(STROKES[n]) } else { mark_of(title) }
+    png(painted(lines, size), size, color, on_color(color))
+}
+
+/// How many pixels a side of `b` has when it can be the app's icon, and 0 when it can't.
+pub fn icon_side(b: [u8]) -> u64 {
+    if b.len() < 24 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' { return 0 }
+    let wide: u64 = 0
+    let high: u64 = 0
+    for i in 0..4u64 {
+        wide = wide * 256 + b[16 + i].to_u64()
+        high = high * 256 + b[20 + i].to_u64()
+    }
+    if wide == high && wide >= ICON_LEAST { wide } else { 0 }
+}
+
+priv fn icon_entry(src: str, size: u64, purpose: str) -> str { "{\"src\":\"$src\",\"sizes\":\"${size}x$size\",\"type\":\"image/png\",\"purpose\":\"$purpose\"}" }
+
+/// What a phone is told about the app. `side` is the size of the app's own picture, or 0 when the icon is drawn.
+pub fn manifest(title: str, color: Color, paper: Color, side: u64) -> str {
+    let icons: Vec<str> = []
+    // Nobody knows how close to its edges a person's picture goes, so a phone may not cut it.
+    if side > 0 { icons.push(icon_entry("/pictures/$ICON_PICTURE", side, "any")) }
+    else { for purpose in ["any", "maskable"] { for size in [192u64, 512] { icons.push(icon_entry("/icons/$size.png", size, purpose)) } } }
+    "{\"id\":\"/\",\"name\":${std.json.encode(title)},\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\"background_color\":\"${paper.hex()}\",\"theme_color\":\"${color.hex()}\",\"icons\":[${std.text.join(icons, ",")}]}"
+}

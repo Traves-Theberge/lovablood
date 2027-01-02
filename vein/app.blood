@@ -16,6 +16,27 @@ pub struct Upload { pub id: u64, pub name: str, pub status: u64 = 0, pub body: s
 @derive(std.Json)
 pub struct Speech { pub on: bool = false, pub text: str = "", pub problem: str = "" }
 
+/// One event from a canvas drawn with `View.canvas`, as JSON. `kind` is `"mounted"`, `"resize"`,
+/// `"unavailable"`, `"pointerdown"`, `"pointermove"`, `"pointerup"`, `"pointercancel"`, `"wheel"` or
+/// `"keydown"`. Every `"mounted"` means a new WebGL2 context and new handles. `x` and `y` are CSS
+/// pixels inside the canvas, `width` and `height` its drawing buffer in device pixels, `key` the key's
+/// name, `delta` a wheel's vertical amount in CSS pixels, and `repeat` whether a key is held down.
+/// `"unavailable"` carries `reason` `"unsupported"` when WebGL2 cannot be created or `"lost"` after
+/// the context was lost.
+@derive(std.Json)
+pub struct CanvasEvent {
+    pub kind: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub key: str = ""
+    pub button: i32 = 0
+    pub delta: f32 = 0.0
+    pub repeat: bool = false
+    pub reason: str = ""
+}
+
 /// A moment on the clock of the visitor's own device, in the time zone it is set to. `date` is written
 /// as a field of kind `date` gives it, `2026-12-27`. `month` is 1 to 12, `hour` 0 to 23, and `weekday`
 /// a word such as `monday`. `ms` counts milliseconds since 1970, like a row's `at`. `zone` is the time

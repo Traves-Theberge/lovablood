@@ -73,6 +73,17 @@ test "a failed or empty answer to a command is survived" {
     }
 }
 
+test "every canvas can receive events at any moment" {
+    let first = Session.new()
+    for i in 0..first.view.canvases {
+        for text in ["", "not json", "{}", "{\"kind\":\"mounted\",\"width\":640,\"height\":400}", "{\"kind\":\"pointerdown\",\"x\":10,\"y\":20}", "{\"kind\":\"unavailable\"}"] {
+            let s = Session.new()
+            let _ = s.event(5, i, 0, text)
+            press_all(mut s, 1)
+        }
+    }
+}
+
 test "a watched table can change at any moment" {
     for i in 0..Session.new().cmds.watched.len() {
         let s = Session.new()

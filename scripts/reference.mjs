@@ -1,11 +1,12 @@
 // Writes docs/reference.md: everything an app can call, taken from the comments and signatures in
 // vein/. Run it after a change there. With --check it only says whether the page is up to date.
 import { readFileSync, writeFileSync } from 'node:fs'
-const root = new URL('..', import.meta.url).pathname
-const source = f => readFileSync(`${root}vein/${f}.blood`, 'utf8')
+import { fileURLToPath } from 'node:url'
+const root = fileURLToPath(new URL('..', import.meta.url))
+const source = f => readFileSync(`${root}vein/${f}.blood`, 'utf8').replace(/\r\n/g, '\n')
 
 // Used by the project around the app, never by the app.
-const INSIDE = ['View', 'View.new', 'View.asking', 'escape_into', 'Cmds', 'Cmds.new', 'Cmds.queue', 'Cmds.visit', 'Cmds.answer', 'Wire', 'Page', 'page_at', 'plain_path',
+const INSIDE = ['View', 'View.new', 'View.asking', 'View.canvas_asking', 'escape_into', 'Cmds', 'Cmds.new', 'Cmds.queue', 'Cmds.visit', 'Cmds.answer', 'Wire', 'Page', 'page_at', 'plain_path',
   'Data.is_empty', 'Data.problem', 'Data.check_problem', 'Data.decided', 'CheckAsk', 'CheckTable', 'Verdict', 'Shelf', 'Data.opens', 'Table.is_open', 'plain_name', 'minutes_of', 'valid_zone', 'Service.secrets', 'Service.host', 'RowAsk', 'Watched', 'WatchAsk', 'PersonAsk', 'CallAsk', 'BuyAsk', 'Session']
 
 function items(text) {
@@ -64,7 +65,7 @@ ${show(pick(x => ['CheckedBy', 'Check', 'Row', 'Data.refuses'].includes(x.name) 
 
 Decode these from \`cmds.reply.body\`, or from the text that \`send\` got: \`std.json.decode<vein.User>(cmds.reply.body)\`.
 
-${show(pick(x => ['Moment', 'User', 'File', 'Order', 'Upload', 'Speech'].includes(x.name)))}`.replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
+${show(pick(x => ['CanvasEvent', 'Moment', 'User', 'File', 'Order', 'Upload', 'Speech'].includes(x.name)))}`.replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
 
 const shown = new Set([...page.matchAll(/`(?:v|cmds|c|c\.row|data\(\)|vein\.Check)\.(\w+)\(|vein\.(\w+)/g)].map(m => m[1] ?? m[2]))
 const lost = all.filter(x => !shown.has(x.name.split('.').at(-1)) && !x.name.startsWith('Reply') && x.name !== 'safe_url')

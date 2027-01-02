@@ -1,0 +1,21 @@
+namespace web
+
+test "what the app keeps on its server is declared correctly" {
+    let why = app.data().problem()
+    assert why == ""
+}
+
+test "every table that the app watches from the start is declared" {
+    for w in Session.new().cmds.watched {
+        let why = if app.data().tables.any({ t => t.name == w.0 }) { "" } else { "cmds.watch names the table ${w.0}, which isn't in app.data()." }
+        assert why == ""
+    }
+}
+
+test "every address in row_pages is one of the app's pages" {
+    let pages = Session.new().cmds.routes
+    for p in app.data().row_pages {
+        let why = if pages.any({ x => x.0 == p.path }) { "" } else { "${p.path} is in row_pages, but not in cmds.pages." }
+        assert why == ""
+    }
+}

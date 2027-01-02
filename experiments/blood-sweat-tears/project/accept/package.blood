@@ -1,0 +1,2 @@
+/// The independent check. Lovablood's change_app writes only inside app/, so the agent can read this but not change it.
+Package { name: "accept", caps: [], deps: [Dep { name: "app" }] }

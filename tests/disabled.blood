@@ -24,6 +24,7 @@ pub fn draw(m: Model, mut v: vein.View<Msg>) {
             v.text("button", "plain", "", "Plain")
             v.el("button", "drawn", "") { mut v => v.text("b", "b", "", "Drawn") }
         }
+        v.form("single", "", .Sent("single")) { mut v => v.field("only", "", "text", "Only", "", { move s => .Typed(s) }) }
         v.disabled(m.off)
         v.form("unready", "", .Sent("unready")) { mut v =>
             v.field("line", "", "text", "Line", m.text, { move s => .Typed(s) })

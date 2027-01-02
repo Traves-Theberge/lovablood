@@ -1,0 +1,475 @@
+/// Jobs on a clock that the test sets. Emails stay in the record, as in a preview.
+namespace heart
+
+const NOON: str = "2027-01-04T12:00:00Z"
+
+priv fn ms_of(s: str) -> u64 fails { std.Malformed } { (std.time.parse_rfc3339(s)?.ns / 1_000_000).to_u64() }
+
+priv fn go_to(s: str) needs { std.sys.Clock, std.sys.Clock.TestControl } fails { std.Malformed } { std.sys.Clock.Test.advance(std.time.millis((ms_of(s)? - now_ms()).to_i64())) }
+
+/// Bookings are summed up and reminded of, and visits are deleted.
+priv fn studio_rules() -> Rules {
+    Rules { mail: Mail { owner: "owner@example.com" }, data: vein.Data {
+        accounts: .Open
+        tables: [table("bookings", .Private), table("visits", .Wall)]
+        jobs: [
+            vein.Job { name: "daily", does: .Summary, table: "bookings", at: "08:00", zone: "UTC", subject: "{count} new", text: "{name} on {day}" }
+            vein.Job { name: "soon", does: .Reminder, table: "bookings", every: .Hour, zone: "UTC", field: "day", subject: "Today, {name}", text: "See you at {day}." }
+            vein.Job { name: "old", does: .Cleanup, table: "visits", at: "03:00", zone: "UTC", days: 30 }
+        ]
+    } }
+}
+
+priv fn only(name: str) -> Rules {
+    let r = studio_rules()
+    r.data.jobs.retain({ j => j.name == name })
+    r
+}
+
+priv fn put_row(db: std.sync.Shared<std.sync.Mutex<State>>, table: str, id: str, owner: str, body: str) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let row = Row { id: id.clone(), owner: owner.clone(), at: now_ms(), body: body.clone() }
+    let _ = change(db, { _s => Plan { changes: [Change { table: table.clone(), row: row.clone() }], reply: answer_json("{}") } })?
+}
+
+priv fn put_person(db: std.sync.Shared<std.sync.Mutex<State>>, id: str, unconfirmed: bool) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    put_row(db, "_users", id, "", std.json.encode(Person { email: "$id@example.com", salt: "", hash: "", unconfirmed }))?
+}
+
+priv fn book(db: std.sync.Shared<std.sync.Mutex<State>>, id: str, who: str, day: str) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    put_row(db, "bookings", id, who, "{\"name\":\"$id\",\"day\":${std.json.encode(day)}}")?
+}
+
+priv fn from_browser(db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules, op: str, text: str) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    answer(db, on, Ask { op: op.clone(), text: text.clone() }, [])
+}
+
+/// `to: subject` of each email so far, oldest first.
+priv fn letters(db: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<str> needs { Bucket, std.sys.Clock } fails { Down } {
+    let out: Vec<str> = []
+    for r in look(db, { s => s.rows("_mail") })? {
+        let x = std.json.decode<Letter>(r.body) catch { _ => continue }
+        out.push("${x.to}: ${x.subject}")
+    }
+    out
+}
+
+priv fn seq_of(db: std.sync.Shared<std.sync.Mutex<State>>) -> u64 needs { Bucket, std.sys.Clock } fails { Down } { look(db, { s => s.seq })? }
+
+priv fn job_of(db: std.sync.Shared<std.sync.Mutex<State>>, name: str) -> JobState needs { Bucket, std.sys.Clock } fails { Down } {
+    look(db, { s => job_in(s, name) })? ?? JobState { mark: "", what: "", when: "", since: 0, told: 0, next: 0 }
+}
+
+test "a summary has what is new since the last one, and a missed one comes once" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("daily")
+        go_to(NOON)?
+        book(db, "before", "ann", "x")?
+        assert round(db, on, false)? == ms_of("2027-01-05T08:00:00Z")?
+        assert letters(db)?.len() == 0
+        go_to("2027-01-04T18:00:00Z")?
+        book(db, "Kim", "ann", "Monday")?
+        book(db, "Lee", "ann", "Friday")?
+        // Asked early, and asked again: nothing happens, and nothing is written.
+        let seq = seq_of(db)?
+        for _i in 0..20u64 { let _ = round(db, on, false)? }
+        assert seq_of(db)? == seq
+        go_to("2027-01-05T08:00:01Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["owner@example.com: 2 new"]
+        assert look(db, { s => s.rows("_mail")[0].body.clone() })?.contains("Kim on Monday\\nLee on Friday\\n")
+        for _i in 0..20u64 { let _ = round(db, on, false)? }
+        // Nothing was added, so the next day brings no email.
+        go_to("2027-01-06T08:00:10Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 1 && job_of(db, "daily")?.runs[0].note.contains("Nothing new")
+        // Nine days asleep, then two looks.
+        book(db, "Mo", "ann", "Sunday")?
+        go_to("2027-01-15T11:00:00Z")?
+        assert round(db, on, false)? == ms_of("2027-01-16T08:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["owner@example.com: 2 new", "owner@example.com: 1 new"]
+        assert job_of(db, "daily")?.runs.len() == 3
+        }
+    }
+}
+
+test "a row that is being saved while a summary is made is in the next one" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("daily")
+        go_to(NOON)?
+        let _ = round(db, on, false)?
+        go_to("2027-01-05T07:59:59Z")?
+        let at = now_ms()
+        go_to("2027-01-05T08:00:01Z")?
+        let _ = round(db, on, false)?
+        // Its time is from before the run, and it arrives after it.
+        let slow = Row { id: "slow", owner: "ann", at, body: "{\"name\":\"slow\"}" }
+        let _ = change(db, { _s => Plan { changes: [Change { table: "bookings", row: slow.clone() }], reply: answer_json("{}") } })?
+        go_to("2027-01-06T08:00:01Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["owner@example.com: 1 new"]
+        }
+    }
+}
+
+test "two servers that look at once do a run once, and one that stops halfway is tried again a few times" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let (one, two) = (new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move one)
+        defer std.sync.Shared.release_mutex(move two)
+        let on = only("daily")
+        let j = on.data.jobs[0].clone()
+        go_to(NOON)?
+        let _ = round(one, on, false)?
+        go_to("2027-01-04T13:00:00Z")?
+        book(one, "Kim", "ann", "Monday")?
+        let _ = look(two, { s => s.seq })?
+        go_to("2027-01-05T08:00:02Z")?
+        // The first takes the run and stops there. The second still sees the old record when it decides.
+        let first = take(one, j, false)?
+        let second = take(two, j, false)?
+        assert first is .Some(_) && second is .None
+        let _ = round(two, on, false)?
+        assert letters(two)?.len() == 0
+        // Ten minutes later it is another server's turn, with the same rows and the same key for the email.
+        go_to("2027-01-05T08:10:03Z")?
+        let again = take(two, j, false)? ?? job_of(two, "none")?
+        assert again.runs.len() == 1
+        let had = first ?? again.clone()
+        assert again.runs[0].tries == 2 && again.mark == had.mark
+        assert again.runs[0].due == had.runs[0].due && again.runs[0].from == had.runs[0].from && again.runs[0].until == had.runs[0].until
+        // The first one wakes up and finishes. It isn't its run any more, so its word doesn't count.
+        do_run(two, on, j, again, false, now_ms() + 1000)?
+        assert job_of(two, "daily")?.runs[0].state == "done"
+        assert letters(two)?.len() == 1
+
+        // One that always stops is given up, and the next day brings what it left out.
+        go_to("2027-01-05T12:00:00Z")?
+        book(two, "Lee", "ann", "Friday")?
+        go_to("2027-01-06T08:00:01Z")?
+        for _i in 0..5u64 {
+            assert take(two, j, false)? is .Some(_)
+            std.sys.Clock.sleep(std.time.seconds(601))
+        }
+        assert take(two, j, false)? is .None
+        assert job_of(two, "daily")?.runs[0].state == "failed"
+        go_to("2027-01-07T08:00:01Z")?
+        let _ = round(two, on, false)?
+        assert letters(two)? == ["owner@example.com: 1 new", "owner@example.com: 1 new"]
+        }
+    }
+}
+
+test "a reminder goes out once, to who added the row, when its time has come" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("soon")
+        go_to("2027-01-04T10:00:00Z")?
+        put_person(db, "ann", false)?
+        put_person(db, "bob", true)?
+        // It was there before the job, and its time passed before there was one.
+        book(db, "older", "ann", "2027-01-04T11:00")?
+        go_to(NOON)?
+        let _ = round(db, on, false)?
+        book(db, "a", "ann", "2027-01-04T14:30")?
+        book(db, "day", "ann", "2027-01-05")?
+        book(db, "past", "ann", "2027-01-04")?
+        book(db, "moved", "ann", "2027-01-04T13:30")?
+        book(db, "gone", "ann", "2027-01-04T13:30")?
+        book(db, "nobody", "", "2027-01-04T13:30")?
+        for bad in ["", "tomorrow", "2027-13-01", "2027-02-30", "2027-1-4", "2027-01-04T25:00", "2027-01-04 13:30", "2027-01-04T13:30:00", "1799069400000", "2027-01-0é"] { book(db, "bad $bad", "ann", bad)? }
+        put_row(db, "bookings", "number", "ann", "{\"day\":20270104}")?
+        go_to("2027-01-04T13:01:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 0
+        // A time that changes before the email is the one that counts.
+        book(db, "moved", "ann", "2027-01-04T16:30")?
+        let _ = change(db, { s => Plan { changes: [Change { table: "bookings", gone: true, row: s.row("bookings", "gone") ?? Row { id: "", owner: "", at: 0, body: "" } }], reply: answer_json("{}") } })?
+        go_to("2027-01-04T15:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["ann@example.com: Today, a"]
+        // Editing brings no second one, whatever the time says now.
+        book(db, "a", "ann", "2027-01-04T15:30")?
+        go_to("2027-01-04T17:00:00Z")?
+        let _ = round(db, on, false)?
+        go_to("2027-01-05T00:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["ann@example.com: Today, a", "ann@example.com: Today, moved", "ann@example.com: Today, day"]
+        // What is remembered of a row goes with the row.
+        assert look(db, { s => s.count(REMINDED) })? == 3
+        let _ = change(db, { s => Plan { changes: [Change { table: "bookings", gone: true, row: s.row("bookings", "a") ?? Row { id: "", owner: "", at: 0, body: "" } }], reply: answer_json("{}") } })?
+        go_to("2027-01-05T01:00:00Z")?
+        let _ = round(db, on, false)?
+        assert look(db, { s => s.count(REMINDED) })? == 2
+        }
+    }
+}
+
+test "nobody is reminded at an address that they haven't confirmed, or a week late" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("soon")
+        on.data.confirms = true
+        go_to(NOON)?
+        put_person(db, "bob", true)?
+        let _ = round(db, on, false)?
+        book(db, "b", "bob", "2027-01-04T13:30")?
+        go_to("2027-01-04T14:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 0 && job_of(db, "soon")?.runs[0].note.contains("confirms their address")
+        put_person(db, "bob", false)?
+        go_to("2027-01-04T15:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["bob@example.com: Today, b"]
+        book(db, "c", "bob", "2027-01-05T10:00")?
+        go_to("2027-01-13T10:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 1 && job_of(db, "soon")?.runs[0].note.contains("more than a week late")
+        go_to("2027-01-13T11:00:00Z")?
+        let _ = round(db, on, false)?
+        assert job_of(db, "soon")?.runs[0].note == "Nobody to remind."
+        }
+    }
+}
+
+test "reminders over the limit of an hour wait, and none is lost" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("soon")
+        go_to(NOON)?
+        put_person(db, "ann", false)?
+        let _ = round(db, on, false)?
+        let rows: Vec<Change> = []
+        for i in 0..230u64 { rows.push(Change { table: "bookings", row: Row { id: "r$i", owner: "ann", at: now_ms(), body: "{\"day\":\"2027-01-04T12:30\"}" } }) }
+        let _ = change(db, { _s => Plan { changes: rows.clone(), reply: answer_json("{}") } })?
+        go_to("2027-01-04T13:00:00Z")?
+        let again = round(db, on, false)?
+        assert look(db, { s => s.count(REMINDED) })? == 200
+        assert again == now_ms() + HOUR / 6 && job_of(db, "soon")?.runs[0].state == "waiting"
+        // Waiting uses up no tries.
+        for _i in 0..6u64 { std.sys.Clock.sleep(std.time.millis((HOUR / 6 + 1000).to_i64())); let _ = round(db, on, false)? }
+        assert look(db, { s => s.count(REMINDED) })? == 230
+        assert job_of(db, "soon")?.runs[0].state == "done"
+        }
+    }
+}
+
+test "a cleanup deletes what is too old, a day after the app first has it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("old")
+        go_to("2026-10-01T00:00:00Z")?
+        let many: Vec<Change> = []
+        for i in 0..1500u64 { many.push(Change { table: "visits", row: Row { id: "v$i", owner: "", at: now_ms(), body: "{}" } }) }
+        let _ = change(db, { _s => Plan { changes: many.clone(), reply: answer_json("{}") } })?
+        put_person(db, "ann", false)?
+        go_to("2026-12-20T00:00:00Z")?
+        put_row(db, "visits", "young", "", "{}")?
+        go_to(NOON)?
+        // Three at night comes first after a day has passed.
+        assert round(db, on, false)? == now_ms() + DAY && job_of(db, "old")?.next == ms_of("2027-01-06T03:00:00Z")?
+        go_to("2027-01-05T03:00:01Z")?
+        let _ = round(db, on, false)?
+        assert look(db, { s => s.count("visits") })? == 1501
+        go_to("2027-01-06T03:00:01Z")?
+        let _ = round(db, on, false)?
+        assert look(db, { s => s.rows("visits") })?.len() == 1
+        assert look(db, { s => s.row("visits", "young") })? is .Some(_)
+        // Its own records are no table of the app.
+        assert look(db, { s => s.count("_users") })? == 1
+        assert job_of(db, "old")?.runs[0].note == "Deleted 1500 rows older than 30 days."
+        // Fewer days is another cleanup, so its owner has a day again.
+        on.data.jobs[0].days = 7
+        let _ = round(db, on, false)?
+        assert job_of(db, "old")?.next == ms_of("2027-01-08T03:00:00Z")?
+        }
+    }
+}
+
+test "another time keeps a job's record, and a job that comes back after a while begins again" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("daily")
+        go_to(NOON)?
+        let _ = round(db, on, false)?
+        let mark = job_of(db, "daily")?.mark
+        on.data.jobs[0].at = "20:00"
+        assert round(db, on, false)? == ms_of("2027-01-04T20:00:00Z")?
+        // An older version without the job looks for a moment while a new one takes over.
+        let none = only("none")
+        let _ = round(db, none, false)?
+        let _ = round(db, on, false)?
+        assert job_of(db, "daily")?.mark == mark && job_of(db, "daily")?.gone == 0
+        let _ = round(db, none, false)?
+        std.sys.Clock.sleep(std.time.seconds(3 * 3600))
+        let _ = round(db, none, false)?
+        assert look(db, { s => s.count(JOBS) })? == 0
+        let _ = round(db, on, false)?
+        assert job_of(db, "daily")?.mark != mark
+        }
+    }
+}
+
+test "a preview runs a job only when its person asks, and a published app never then" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = studio_rules()
+        go_to(NOON)?
+        put_person(db, "ann", false)?
+        book(db, "a", "ann", "2027-02-01")?
+        assert from_browser(db, on, "jobs", "").status == 200
+        assert look(db, { s => s.count(JOBS) })? == 0
+        let press = "{\"op\":\"try-job\",\"id\":\"daily\"}"
+        assert manage(db, on, press).status == 200
+        // For a reminder it is as if the time had come.
+        assert manage(db, on, "{\"op\":\"try-job\",\"id\":\"soon\"}").status == 200
+        assert letters(db)? == ["owner@example.com: 1 new", "ann@example.com: Today, a"]
+        assert said(manage(db, on, "{\"op\":\"jobs\"}")).contains("An email with 1 new row.")
+        assert manage(db, on, "{\"op\":\"try-job\",\"id\":\"no\"}").status == 404
+        // A browser can't press it, or reach the records.
+        assert from_browser(db, on, "try-job", "{\"id\":\"daily\"}").status == 404
+        for t in [JOBS, REMINDED] { for op in ["list", "insert", "update", "delete"] { assert from_browser(db, on, op, insert(t)).status == 404 } }
+        on.public = true
+        assert manage(db, on, press).status == 403
+        }
+    }
+}
+
+test "the address for jobs costs nothing until something is due" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("old")
+        on.public = true
+        go_to(NOON)?
+        assert said(from_browser(db, on, "jobs", "")) == "{}"
+        let seq = seq_of(db)?
+        assert seq == 1
+        let seen = std.sync.Shared.with_mutex(db, { mut s => (s.jobs_at, s.jobs_busy) })
+        assert seen.0 > now_ms() && !seen.1
+        // Even the folder isn't looked at.
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Clock.sleep(std.time.seconds(60))
+        for _i in 0..1000u64 { assert from_browser(db, on, "jobs", "").status == 200 }
+        // While the server is at work, the clock of its own never waits, and only one caller does.
+        std.sync.Shared.with_mutex(db, { mut s => s.jobs_busy = true })
+        let before = now_ms()
+        do_due(db, on, false)?
+        std.sync.Shared.with_mutex(db, { mut s => s.jobs_waited = true })
+        do_due(db, on, true)?
+        assert now_ms() == before
+        std.sync.Shared.with_mutex(db, { mut s => s.jobs_waited = false })
+        do_due(db, on, true)?
+        assert now_ms() == before + BUDGET && !std.sync.Shared.with_mutex(db, { mut s => s.jobs_waited })
+        }
+        provide { Folder("/proc/nowhere"), std.sys.Clock.Test } {
+        // What can't be written now is asked for again soon, and the caller learns of it.
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("old")
+        on.public = true
+        go_to(NOON)?
+        assert from_browser(db, on, "jobs", "").status == 503
+        let seen = std.sync.Shared.with_mutex(db, { mut s => (s.jobs_at, s.jobs_busy) })
+        assert seen.0 == now_ms() + 10_000 && !seen.1
+        }
+    }
+}
+
+test "a job says what it needs" {
+    assert studio_rules().data.problem() == ""
+    let wrong: Vec<(vein.Job, str)> = [
+        (vein.Job { name: "x", does: .Cleanup, table: "_users", every: .Hour, days: 1 }, "isn't declared")
+        (vein.Job { name: "x", does: .Cleanup, table: "nothing", every: .Hour, days: 1 }, "isn't declared")
+        (vein.Job { name: "x", does: .Cleanup, table: "visits", every: .Hour }, "needs days")
+        (vein.Job { name: "x", does: .Cleanup, table: "visits", every: .Hour, days: 4000 }, "needs days")
+        (vein.Job { name: "x", does: .Cleanup, table: "visits", days: 1, zone: "UTC" }, "needs at")
+        (vein.Job { name: "x", does: .Cleanup, table: "visits", days: 1, at: "08:00" }, "needs zone")
+        (vein.Job { name: "x", does: .Cleanup, table: "visits", every: .Week, days: 1, at: "08:00", zone: "UTC" }, "needs day")
+        (vein.Job { name: "x", does: .Summary, table: "visits", every: .Hour }, "subject and text")
+        (vein.Job { name: "x", does: .Summary, table: "visits", every: .Hour, subject: "a", text: "b", days: 3 }, "only a cleanup")
+        (vein.Job { name: "x", does: .Reminder, table: "visits", every: .Hour, subject: "a", text: "b", zone: "UTC" }, "needs field")
+        (vein.Job { name: "x", does: .Reminder, table: "visits", every: .Hour, subject: "a", text: "b", field: "day" }, "needs zone")
+        (vein.Job { name: "old", does: .Cleanup, table: "visits", every: .Hour, days: 1 }, "must be unique")
+    ]
+    for w in wrong {
+        let d = studio_rules().data
+        d.jobs.push(w.0.clone())
+        let why = d.problem()
+        assert why.contains(w.1)
+    }
+    let d = only("soon").data
+    d.accounts = .Off
+    d.tables = [table("bookings", .Wall)]
+    assert d.problem().contains("set accounts")
+}
+
+test "a reminder's time is on the clock of the job's zone, also when that clock changes" {
+    // A computer without zone files can't tell. Those that check Lovablood have them.
+    provide { std.sys.Host } { if !knows_zone("America/New_York") { return } }
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = only("soon")
+        on.data.jobs[0].zone = "America/New_York"
+        go_to("2027-03-14T00:00:00Z")?
+        put_person(db, "ann", false)?
+        let _ = round(db, on, false)?
+        // The clock goes from 2:00 to 3:00 at 07:00 UTC, so 2:30 never shows.
+        book(db, "skipped", "ann", "2027-03-14T02:30")?
+        book(db, "nine", "ann", "2027-03-14T09:00")?
+        go_to("2027-03-14T06:59:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 0
+        go_to("2027-03-14T07:00:01Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["ann@example.com: Today, skipped"]
+        go_to("2027-03-14T13:00:01Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)?.len() == 2
+        }
+    }
+}

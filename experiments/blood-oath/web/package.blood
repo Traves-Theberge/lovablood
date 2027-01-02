@@ -1,0 +1,6 @@
+/// The browser build: exports one running app to `vein/host.js`. No imports, so no access to anything.
+Package {
+    name: "web"
+    deps: [Dep { name: "app" }, Dep { name: "vein" }]
+    ffi: Ffi { symbols: ["vein_*"] }
+}

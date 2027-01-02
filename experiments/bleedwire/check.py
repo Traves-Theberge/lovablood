@@ -76,7 +76,12 @@ class Server:
         return {t["name"] for t in self.req("tools/list").get("tools", [])}
 
     def call(self, tool, name):
-        result = self.req("tools/call", {"name": tool, "arguments": {"name": name, "json": True}})
+        args = {"name": name, "json": True}
+        if tool == "bleedwire_test_gate":
+            # The default now returns only direct and sibling tests. Ask for every
+            # transitive test, which is what the independent source scan derives.
+            args["all_reaching"] = True
+        result = self.req("tools/call", {"name": tool, "arguments": args})
         if result.get("isError"):
             raise Failure(f"{tool} {name}: {result}")
         text = result["content"][0]["text"].replace(str(self.app) + "/", "")

@@ -1,0 +1,160 @@
+namespace heart
+
+priv fn listing() -> Rules {
+    let d = vein.Data { accounts: .Open, prices: [vein.Price { name: "book", label: "The book", cents: 1800 }] }
+    for t in [("site", vein.Rule.Site), ("posts", vein.Rule.Posts), ("wall", vein.Rule.Wall), ("notes", vein.Rule.Private), ("tasks", vein.Rule.Team), ("inbox", vein.Rule.Inbox)] {
+        d.tables.push(vein.Table { name: t.0.clone(), rule: t.1.clone() })
+        d.row_pages.push(vein.RowPages { path: "/${t.0}/*", table: t.0.clone() })
+    }
+    d.tables.push(vein.Table { name: "sold", rule: .Site, paid: ["book"] })
+    d.row_pages.push(vein.RowPages { path: "/sold/*", table: "sold" })
+    d.row_pages.push(vein.RowPages { path: "/gone/*", table: "gone" })
+    d.row_pages.push(vein.RowPages { path: "/people/*", table: "_users" })
+    Rules { data: d, site: "https://a.example", pages: ["/", "/about"] }
+}
+
+priv fn keep(db: std.sync.Shared<std.sync.Mutex<State>>, table: str, id: str, body: str, changed: u64) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let row = Row { id: id.clone(), owner: "ann", at: 5000, body: body.clone(), changed }
+    let _ = change(db, { _s => Plan { changes: [Change { table: table.clone(), row: row.clone() }], reply: answer_json("{}") } })?
+}
+
+/// The addresses in a file, without the site's own part, with a space between.
+priv fn addresses(r: Reply) -> str {
+    let out: Vec<str> = []
+    let parts = said(r).split("<loc>")
+    for i in 1..parts.len() { out.push(parts[i].splitn("</loc>", 2)[0].replace("https://a.example", "")) }
+    std.text.join(out, " ")
+}
+
+test "the sitemap lists rows that a stranger can read, and nothing of the others" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        for t in ["site", "posts", "wall", "notes", "tasks", "inbox", "sold", "gone", "_users"] { keep(db, t, "row-of-$t", "{}", 0)? }
+        // The declaration names all of them, as if nobody had checked it.
+        assert on.data.problem() != ""
+        assert addresses(sitemap(db, on, .None)) == "/ /about /site/row-of-site /posts/row-of-posts /wall/row-of-wall"
+        assert !said(sitemap(db, on, .None)).contains("lastmod")
+        assert said(manage(db, on, "{\"op\":\"overview\"}")).contains("\"listed\":3,\"fixed\":2")
+        on.pages = []
+        assert said(manage(db, on, "{\"op\":\"overview\"}")).contains("\"listed\":3,\"fixed\":null")
+        }
+    }
+}
+
+/// A bucket that nobody can reach.
+layer Away: Bucket {
+    fn put(_name: str, _bytes: Vec<u8>) -> Put { .Lost }
+    fn get(_name: str) -> Got { .Lost }
+    fn drop_file(_name: str) {}
+    fn last(_prefix: str) -> Option<str> { .None }
+}
+
+test "without the data there is no list that looks complete" {
+    provide { std.sys.Host } {
+        provide { Away } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        assert sitemap(db, on, .None).status == 503
+        // An app without such pages asks nobody.
+        on.data.row_pages = []
+        assert addresses(sitemap(db, on, .None)) == "/ /about"
+        }
+    }
+}
+
+test "a hidden app lists nothing" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        on.data.hidden = true
+        keep(db, "site", "a", "{}", 0)?
+        for part in [Option<u64>.None, .Some(1)] {
+            let r = sitemap(db, on, part)
+            assert r.status == 404
+            assert r.body.len() == 0
+        }
+        assert said(manage(db, on, "{\"op\":\"overview\"}")).contains("\"listed\":0,\"fixed\":0")
+        }
+    }
+}
+
+test "a row's own text is encoded, and what can't be an address is left out" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        on.data.row_pages = [vein.RowPages { path: "/site/*", table: "site", field: "slug" }]
+        let long = ""
+        for _i in 0..LONGEST_PATH { long.push("x") }
+        let slugs: Vec<str> = ["\"<b>&'\"", "\"a..b?c#d\"", "\"a/b\"", "\"brûlée\"", "7", "\"7\"", "\"\"", "\" \"", "\".\"", "\"..\"", "null", "true", "[1]", "{\"a\":1}", "\"$long\""]
+        for i in 0..slugs.len() { keep(db, "site", "r$i", "{\"slug\":${slugs[i]}}", 0)? }
+        keep(db, "site", "none", "{}", 0)?
+        assert addresses(sitemap(db, on, .None)) == "/ /about /site/%3Cb%3E%26%27 /site/a..b%3Fc%23d /site/br%C3%BBl%C3%A9e /site/7"
+        }
+    }
+}
+
+test "the date is that of the last change, and a change shows at once" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        keep(db, "site", "old", "{}", 0)?
+        keep(db, "site", "new", "{}", 1_767_225_600_999)?
+        assert said(sitemap(db, on, .None)).contains("/site/old</loc></url><url><loc>https://a.example/site/new</loc><lastmod>2026-01-01T00:00:00Z</lastmod></url>")
+        std.sys.Clock.Test.advance(std.time.seconds(31_536_000))
+        let before = now_ms()
+        assert manage(db, on, "{\"op\":\"update\",\"table\":\"site\",\"id\":\"old\",\"row\":\"{}\"}").status == 200
+        assert look(db, { s => s.row("site", "old") })? == .Some(Row { id: "old", owner: "ann", at: 5000, body: "{}", changed: before })
+        assert said(sitemap(db, on, .None)).count("<lastmod>") == 2
+        let _ = manage(db, on, "{\"op\":\"delete\",\"table\":\"site\",\"id\":\"old\"}")
+        assert addresses(sitemap(db, on, .None)) == "/ /about /site/new"
+        // The app sees what it saw before.
+        assert !said(answer(db, on, Ask { op: "list", text: "{\"table\":\"site\"}" }, [])).contains("changed")
+        // A row from before the time of a change was written down.
+        assert (std.json.decode<Row>("{\"id\":\"a\",\"owner\":\"\",\"at\":7,\"body\":\"{}\"}")?).changed == 0
+        }
+    }
+}
+
+test "too many addresses for one file are split, and lots of data isn't read again at every change" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = listing()
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        let rows: Vec<Row> = []
+        for i in 0..2 * IN_ONE - 2 { rows.push(Row { id: "r$i", owner: "", at: 1, body: "{}" }) }
+        std.sync.Shared.with_mutex(db, { mut s => s.shelves.push(Shelf { name: "site", rows: rows.clone() }); s.bytes = rows.len() * 102 })
+        assert addresses(sitemap(db, on, .None)) == "/sitemap.xml?part=1 /sitemap.xml?part=2"
+        assert said(sitemap(db, on, .None)).contains("<sitemapindex ")
+        let (one, two) = (addresses(sitemap(db, on, .Some(1))), addresses(sitemap(db, on, .Some(2))))
+        assert one.starts_with("/ /about /site/r0 ") && one.ends_with(" /site/r${IN_ONE - 3}") && one.count(" ") == IN_ONE - 1
+        assert two.starts_with("/site/r${IN_ONE - 2} ") && two.ends_with(" /site/r${2 * IN_ONE - 3}") && two.count(" ") == IN_ONE - 1
+        for n in [0u64, 3, MOST_FILES + 1, std.u64.MAX] { assert sitemap(db, on, .Some(n)).status == 404 }
+        keep(db, "site", "late", "{}", 0)?
+        assert sitemap(db, on, .Some(3)).status == 404
+        std.sys.Clock.Test.advance(std.time.seconds(11))
+        assert addresses(sitemap(db, on, .Some(3))) == "/site/late"
+        }
+    }
+}

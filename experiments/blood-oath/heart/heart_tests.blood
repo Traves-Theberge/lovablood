@@ -1,0 +1,572 @@
+/// The rules, tried as different people against data in a folder that disappears.
+namespace heart
+
+const KEY: str = "sk-only-for-the-server"
+
+priv fn table(name: str, rule: vein.Rule) -> vein.Table { vein.Table { name: name.clone(), rule: rule.clone() } }
+
+priv fn rules() -> Rules {
+    Rules { data: vein.Data { accounts: .Open, uploads: .Members, tables: [table("notes", .Private), table("tasks", .Team), table("posts", .Posts), table("wall", .Wall), table("inbox", .Inbox), table("site", .Site)] } }
+}
+
+struct Browser { session: str = "", from: str = "1.1.1.1" }
+
+fn Browser.ask(mut b: Browser, db: std.sync.Shared<std.sync.Mutex<State>>, op: str, text: str) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    b.ask_of(db, rules(), op, text)
+}
+
+fn Browser.ask_of(mut b: Browser, db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, op: str, text: str) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    let r = answer(db, rules, Ask { op: op.clone(), text: text.clone(), session: b.session.clone(), from: b.from.clone() }, [])
+    if r.session is .Some(s) { b.session = s.clone() }
+    r
+}
+
+priv fn said(r: Reply) -> str { std.text.from_utf8_lossy(r.body) }
+
+priv fn person(email: str) -> str { std.json.encode(vein.PersonAsk { email: email.clone(), password: "correct horse" }) }
+
+priv fn insert(table: str) -> str { "{\"table\":\"$table\",\"row\":\"{\\\"text\\\":\\\"hello\\\"}\"}" }
+
+priv fn id_in(r: Reply) -> str { text_at(std.json.decode<std.json.Value>(said(r)) ?? std.json.Value.Null, "id") }
+
+test "each rule lets in exactly who it names" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (visitor, ann, bob, boss) = (Browser {}, Browser {}, Browser {}, Browser {})
+        assert ann.ask(db, "sign-up", person("ann@example.com")).status == 200
+        assert bob.ask(db, "sign-up", person("bob@example.com")).status == 200
+        let made = boss.ask(db, "sign-up", person("boss@example.com"))
+        assert manage(db, rules(), "{\"op\":\"set-admin\",\"id\":\"${id_in(made)}\",\"admin\":true}").status == 200
+
+        // For each table: may insert, then may read, then may delete Ann's or the admin's row.
+        let expected: Vec<(str, str, str, str)> = [
+            // visitor, ann, bob, boss
+            ("notes", "-+++", "-+--", "-+--")
+            ("tasks", "-+++", "-+++", "-+++")
+            ("posts", "-+++", "++++", "-+-+")
+            ("wall", "++++", "++++", "---+")
+            ("inbox", "++++", "---+", "---+")
+            ("site", "---+", "++++", "---+")
+        ]
+        for e in expected {
+            let (inserts, reads, deletes) = ("", "", "")
+            for i in 0..4u64 {
+                let r = if i == 0 { visitor.ask(db, "insert", insert(e.0)) } else if i == 1 { ann.ask(db, "insert", insert(e.0)) } else if i == 2 { bob.ask(db, "insert", insert(e.0)) } else { boss.ask(db, "insert", insert(e.0)) }
+                inserts.push(if r.status == 200 { "+" } else { "-" })
+            }
+            for i in 0..4u64 {
+                let row = if e.0 == "site" { id_in(boss.ask(db, "insert", insert(e.0))) } else { id_in(ann.ask(db, "insert", insert(e.0))) }
+                let q = "{\"table\":\"${e.0}\"}"
+                let d = "{\"table\":\"${e.0}\",\"id\":\"$row\"}"
+                let (l, r) = if i == 0 { (visitor.ask(db, "list", q), visitor.ask(db, "delete", d)) } else if i == 1 { (ann.ask(db, "list", q), ann.ask(db, "delete", d)) } else if i == 2 { (bob.ask(db, "list", q), bob.ask(db, "delete", d)) } else { (boss.ask(db, "list", q), boss.ask(db, "delete", d)) }
+                reads.push(if said(l).contains(row) { "+" } else { "-" })
+                deletes.push(if r.status == 200 { "+" } else { "-" })
+            }
+            assert "${e.0} $inserts $reads $deletes" == "${e.0} ${e.1} ${e.2} ${e.3}"
+        }
+        assert visitor.ask(db, "list", "{\"table\":\"_users\"}").status == 404
+        assert boss.ask(db, "list", "{\"table\":\"_users\"}").status == 404
+        }
+    }
+}
+
+test "a row can't pretend to be someone else's" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let ann = Browser {}
+        let _ = ann.ask(db, "sign-up", person("ann@example.com"))
+        let r = ann.ask(db, "insert", "{\"table\":\"posts\",\"row\":\"{\\\"owner\\\":\\\"bob\\\",\\\"id\\\":\\\"1\\\",\\\"at\\\":5,\\\"n\\\":1}\"}")
+        assert r.status == 200 && !said(r).contains("bob") && said(r).ends_with(",\"n\":1}")
+        assert ann.ask(db, "insert", "{\"table\":\"posts\",\"row\":\"[1]\"}").status == 400
+        }
+    }
+}
+
+test "passwords, sessions and hashes" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (a, b) = (Browser {}, Browser {})
+        assert a.ask(db, "sign-up", "{\"email\":\"a@b.co\",\"password\":\"short\"}").status == 400
+        assert a.ask(db, "sign-up", "{\"email\":\"nobody\",\"password\":\"long enough\"}").status == 400
+        assert a.ask(db, "sign-up", person(" Ann@Example.com ")).status == 200
+        assert b.ask(db, "sign-up", person("ann@example.com")).status == 409
+        assert b.ask(db, "sign-in", "{\"email\":\"ann@example.com\",\"password\":\"wrong horse\"}").status == 401
+        assert b.ask(db, "sign-in", person("ann@example.com")).status == 200
+        assert b.ask(db, "me", "").status == 200
+        // A new password ends every other session.
+        assert a.ask(db, "password", "{\"password\":\"correct horse\",\"next\":\"battery staple\"}").status == 200
+        assert a.ask(db, "me", "").status == 200
+        assert b.ask(db, "me", "").status == 401
+        let held = a.session.clone()
+        assert a.ask(db, "sign-out", "").status == 200
+        a.session = held.clone()
+        assert a.ask(db, "me", "").status == 401
+        let all = look(db, { s => std.json.encode(s.shelves) })?
+        assert !all.contains("battery staple") && !all.contains(held)
+        let tries: u64 = 0
+        for _i in 0..12u64 { if b.ask(db, "sign-in", "{\"email\":\"ann@example.com\",\"password\":\"guess guess\"}").status == 429 { tries += 1 } }
+        assert tries >= 2
+        }
+    }
+}
+
+test "two servers on one bucket never lose a change, and a new one starts from it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let (one, two) = (new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move one)
+        defer std.sync.Shared.release_mutex(move two)
+        let v = Browser {}
+        for i in 0..60u64 {
+            v.from = "$i"
+            let r = if i % 2 == 0 { v.ask(one, "insert", insert("wall")) } else { v.ask(two, "insert", insert("wall")) }
+            assert r.status == 200
+        }
+        assert (Bucket.last("snap/") ?? "") == "snap/00000000000000000050"
+        let three = new_store()
+        defer std.sync.Shared.release_mutex(move three)
+        assert look(three, { s => s.count("wall") })? == 60
+        assert look(three, { s => s.seq })? == 60
+        }
+    }
+}
+
+priv fn import_ask(mark: str, table: str, from: u64, rows: u64) -> str {
+    let list: Vec<str> = []
+    for i in 0..rows { list.push("{\"n\":${from + i}}") }
+    "{\"op\":\"import\",\"id\":\"$mark\",\"table\":\"$table\",\"rows\":[${std.text.join(list, ",")}]}"
+}
+
+/// A folder where the answer to every write gets lost, and what was written can't be looked up. `kept` says
+/// whether it was written all the same.
+layer Cut(dir: str, kept: bool): Bucket needs { std.sys.Fs, std.sys.Random } {
+    fn put(name: str, bytes: Vec<u8>) -> Put {
+        if kept { let _ = put_in(dir, name, bytes) }
+        .Lost
+    }
+    fn get(name: str) -> Got { if std.sys.Fs.exists(std.path.join(dir, name)) ?? true { .Lost } else { .Nothing } }
+    fn drop_file(_name: str) {}
+    fn last(_prefix: str) -> Option<str> { .Some("") }
+}
+
+test "an import is all there or not at all, and asking again adds nothing twice" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let (one, two, three) = (new_store(), new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move one)
+        defer std.sync.Shared.release_mutex(move two)
+        defer std.sync.Shared.release_mutex(move three)
+        let (a, b) = ("00000000000000aa", "00000000000000bb")
+        // The server stops before the write arrives: nothing is there.
+        provide { Cut(dir, false) } { assert manage(one, rules(), import_ask(a, "site", 0, 300)).status == 503 }
+        provide { Folder(dir) } { assert look(two, { s => s.count("site") })? == 0 }
+        // It stops after the write, before anyone hears of it: everything is there, and a second try finds it.
+        provide { Cut(dir, true) } { assert manage(one, rules(), import_ask(a, "site", 0, 300)).status == 503 }
+        provide { Folder(dir) } {
+            assert said(manage(one, rules(), import_ask(a, "site", 0, 300))) == "{\"added\":300}"
+            assert said(manage(two, rules(), import_ask(a, "site", 0, 300))) == "{\"added\":300}"
+            // Two servers bring in and add rows, each without knowing what the other just did.
+            let v = Browser {}
+            assert v.ask(one, "insert", insert("wall")).status == 200
+            assert manage(two, rules(), import_ask(b, "site", 300, 200)).status == 200
+            assert v.ask(one, "insert", insert("wall")).status == 200
+            assert (Bucket.last("log/") ?? "") == "log/00000000000000000004"
+            assert look(three, { s => (s.count("site"), s.count("wall")) })? == (500, 2)
+            assert manage(three, rules(), "{\"op\":\"rows\",\"table\":\"site\"}").status == 200
+            // One wrong row, and too many: nothing goes in.
+            assert manage(three, rules(), "{\"op\":\"import\",\"id\":\"00000000000000cc\",\"table\":\"site\",\"rows\":[{\"n\":1},5]}").status == 400
+            assert manage(three, rules(), import_ask("00000000000000cc", "site", 0, MOST_ROWS + 1)).status == 413
+            assert manage(three, rules(), import_ask("short", "site", 0, 1)).status == 400
+            assert manage(three, rules(), import_ask("00000000000000cc", "_users", 0, 1)).status == 404
+            assert look(three, { s => s.count("site") })? == 500
+        }
+    }
+}
+
+test "a table comes out part by part, every row once" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        assert manage(db, rules(), import_ask("00000000000000aa", "site", 0, MOST_ROWS)).status == 200
+        // Long rows, so that it takes several parts.
+        let long = std.text.repeat("x", 60_000)
+        for i in 0..100u64 { assert manage(db, rules(), "{\"op\":\"insert\",\"table\":\"site\",\"row\":${std.json.encode("{\"n\":${MOST_ROWS + i},\"long\":\"$long\"}")}}").status == 200 }
+        let (last, n, parts) = ("", 0u64, 0u64)
+        loop {
+            let p = std.json.decode<Part>(said(manage(db, rules(), "{\"op\":\"all\",\"table\":\"site\",\"id\":\"$last\"}")))?
+            for r in p.rows { assert (r.get("n") ?? std.json.Value.Null).as_u64() == Option.Some(n); n += 1 }
+            last = text_at(p.rows[p.rows.len() - 1], "id")
+            parts += 1
+            if !p.more { break }
+        }
+        assert n == MOST_ROWS + 100 && parts > 1
+        assert manage(db, rules(), "{\"op\":\"all\",\"table\":\"site\",\"id\":\"gone\"}").status == 409
+        }
+    }
+}
+
+/// The code in the newest email of a preview.
+priv fn last_code(db: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { Bucket, std.sys.Clock } fails { Down } {
+    let all = look(db, { s => s.rows("_mail") })?
+    if all.len() == 0 { return "" }
+    let x = std.json.decode<Letter>(all[all.len() - 1].body) catch { _ => return "" }
+    let at = x.text.find("code is ") ?? return ""
+    x.text[at + 8..at + 16].clone()
+}
+
+priv fn code_ask(code: str) -> str { std.json.encode(vein.PersonAsk { password: code.clone() }) }
+
+priv fn wrong(code: str) -> str { if code == "00000000" { "00000001" } else { "00000000" } }
+
+test "someone who signed up can only look until a code shows that the address is theirs" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = rules()
+        on.data.confirms = true
+        on.data.resets = true
+        on.data.emails = [vein.Email { name: "thanks", table: "notes", to: .Member, subject: "Thanks", text: "" }]
+        on.data.prices = [vein.Price { name: "class", label: "One class", cents: 100 }]
+        on.data.services = [vein.Service { name: "weather", url: "https://weather.example.com/", who: .Everyone }]
+        let (old, ann, bob, cat, added) = (Browser {}, Browser {}, Browser {}, Browser {}, Browser {})
+
+        // An account from before, and one that the owner adds, aren't asked.
+        assert old.ask(db, "sign-up", person("old@example.com")).status == 200
+        assert !said(old.ask_of(db, on, "me", "")).contains("\"unconfirmed\":true")
+        assert old.ask_of(db, on, "insert", insert("notes")).status == 200
+        let password = text_at(std.json.decode<std.json.Value>(said(manage(db, on, "{\"op\":\"add-user\",\"email\":\"added@example.com\"}")))?, "password")
+        assert added.ask_of(db, on, "sign-in", "{\"email\":\"added@example.com\",\"password\":\"$password\"}").status == 200
+        assert added.ask_of(db, on, "insert", insert("notes")).status == 200
+
+        let before = look(db, { s => s.count("_mail") })?
+        let made = ann.ask_of(db, on, "sign-up", person("ann@example.com"))
+        assert made.status == 200 && said(made).contains("\"unconfirmed\":true")
+        let code = last_code(db)?
+        assert code.len() == 8
+        let kept = look(db, { s => std.json.encode(s.rows("_confirms")) })?
+        assert kept.len() > 2 && !kept.contains(code)
+        for t in ["notes", "tasks", "posts", "wall", "inbox", "site"] {
+            let r = ann.ask_of(db, on, "insert", insert(t))
+            assert r.status == 403 && said(r).contains("enter the code we sent to ann@example.com")
+        }
+        for op in ["update", "delete", "buy", "call", "upload"] {
+            let r = ann.ask_of(db, on, op, "{\"table\":\"tasks\",\"price\":\"class\",\"service\":\"weather\"}")
+            assert "$op ${r.status}" == "$op 403" && said(r).contains("Confirm your email")
+        }
+        assert ann.ask_of(db, on, "list", "{\"table\":\"posts\"}").status == 200
+        assert look(db, { s => s.count("_mail") })? == before + 1
+
+        // A wrong code, someone else's, and one that is too old.
+        assert ann.ask_of(db, on, "confirm", code_ask(wrong(code))).status == 400
+        assert bob.ask_of(db, on, "confirm", code_ask(code)).status == 401
+        assert bob.ask_of(db, on, "sign-up", person("bob@example.com")).status == 200
+        assert bob.ask_of(db, on, "confirm", code_ask(code)).status == 400
+        let row = look(db, { s => s.rows("_confirms")[0].clone() })?
+        let x = std.json.decode<Code>(row.body)?
+        assert x.until > now_ms() && x.until <= now_ms() + 900_000
+        let late = Row { id: row.id.clone(), owner: "", at: row.at, body: std.json.encode(Code { code: x.code, until: now_ms() - 1 }) }
+        assert change(db, { _s => Plan { changes: [Change { table: "_confirms", row: late.clone() }], reply: answer_json("{}") } })?.status == 200
+        assert ann.ask_of(db, on, "confirm", code_ask(code)).status == 400
+        assert ann.ask_of(db, on, "insert", insert("notes")).status == 403
+
+        // A new one works once, and a changed password doesn't confirm anything.
+        assert ann.ask_of(db, on, "password", "{\"password\":\"correct horse\",\"next\":\"correct horse\"}").status == 200
+        assert ann.ask_of(db, on, "insert", insert("notes")).status == 403
+        assert ann.ask_of(db, on, "new-code", "").status == 200
+        let users = "{\"op\":\"users\"}"
+        assert said(manage(db, on, users)).split("\"unconfirmed\":true").len() == 3
+        let done = ann.ask_of(db, on, "confirm", code_ask(" ${last_code(db)?} "))
+        assert done.status == 200 && !said(done).contains("\"unconfirmed\":true")
+        assert ann.ask_of(db, on, "insert", insert("notes")).status == 200
+        assert said(manage(db, on, users)).split("\"unconfirmed\":true").len() == 2
+
+        // Guesses run out, and so do codes, even for the right one.
+        for _i in 0..12u64 { let _ = bob.ask_of(db, on, "confirm", code_ask("x")) }
+        for _i in 0..4u64 { assert bob.ask_of(db, on, "new-code", "").status == 200 }
+        assert bob.ask_of(db, on, "new-code", "").status == 429
+        assert bob.ask_of(db, on, "confirm", code_ask(last_code(db)?)).status == 429
+
+        // A new password by email shows the same thing.
+        assert cat.ask_of(db, on, "sign-up", person("cat@example.com")).status == 200
+        assert cat.ask_of(db, on, "forgot", person("cat@example.com")).status == 200
+        assert cat.ask_of(db, on, "reset", std.json.encode(vein.PersonAsk { email: "cat@example.com", password: last_code(db)?, next: "battery staple" })).status == 200
+        assert cat.ask_of(db, on, "insert", insert("notes")).status == 200
+        }
+    }
+}
+
+test "a published app without email says why nobody can confirm" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = rules()
+        on.data.confirms = true
+        on.public = true
+        let ann = Browser {}
+        assert ann.ask_of(db, on, "sign-up", person("ann@example.com")).status == 200
+        assert said(ann.ask_of(db, on, "insert", insert("notes"))).contains("ask its owner")
+        assert ann.ask_of(db, on, "new-code", "").status == 503
+        assert said(manage(db, on, "{\"op\":\"mail\"}")).contains("not set up")
+        }
+    }
+}
+
+test "a secret goes to its own host only" {
+    let secrets: Vec<Secret> = [Secret { name: "KEY", host: "api.example.com", value: KEY }]
+    assert (filled("Bearer {KEY}", secrets, "api.example.com") ?? "") == "Bearer $KEY"
+    assert filled("Bearer {KEY}", secrets, "evil.example") is .None
+    assert filled("Bearer {OTHER}", secrets, "api.example.com") is .None
+    for bad in ["/x", "../x", "a b", "a\\b", "a#b", "x\ny"] { assert !safe_path(bad) }
+    assert safe_path("v1/models?limit=5&q=a%20b")
+}
+
+test "visitors are counted without being kept, and each only once" {
+    let s = ""
+    for i in 0..3000u64 { s = marked(s, "person $i") }
+    let once = visitors(s)
+    assert once > 2700 && once < 3300
+    for i in 0..3000u64 { s = marked(s, "person $i") }
+    assert visitors(s) == once
+    let few = marked(marked(marked("", "a"), "b"), "a")
+    assert visitors(few) == 2
+    assert visitors(joined(few, marked("", "c"))) == 3
+    assert visitors("") == 0
+}
+
+test "a day adds up, and names only so many pages" {
+    let a = Day { day: "2026-12-27", views: 2, sketch: marked("", "x"), pages: [Count { name: "/", n: 2 }] }
+    let b = Day { day: "2026-12-27", views: 1, sketch: marked("", "x"), pages: [Count { name: "/", n: 1 }], sources: [Count { name: "example.com", n: 1 }] }
+    let d = merged(a, b)
+    assert d.views == 3
+    assert visitors(d.sketch) == 1
+    assert d.pages == [Count { name: "/", n: 3 }]
+    let many: Vec<Count> = []
+    for i in 0..200u64 { count_in(mut many, "/$i", 1) }
+    assert many.len() == 61
+    assert many[60].n == 140
+    assert day_name(1_798_329_600_000) == "2026-12-27"
+    assert is_bot("Googlebot/2.1") && is_bot("") && !is_bot("Mozilla/5.0 (Macintosh)")
+}
+
+test "an email's words come from the app, and a row only fills them in" {
+    assert worded("{name} on {day}{none}!", "{\"name\":\"Ann {day}\",\"day\":3}") == "Ann {day} on 3!"
+    assert worded("no end {name", "{}") == "no end {name"
+}
+
+test "what Stripe says decides what an order is" {
+    let cases: Vec<(str, str)> = [
+        ("{\"status\":\"open\",\"payment_status\":\"unpaid\"}", "open")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"subscription\":null}", "paid")
+        ("{\"status\":\"complete\",\"payment_status\":\"unpaid\"}", "waiting")
+        ("{\"status\":\"expired\",\"payment_status\":\"unpaid\"}", "expired")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"subscription\":{\"status\":\"canceled\"}}", "ended")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"subscription\":{\"status\":\"unpaid\"}}", "ended")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"subscription\":{\"status\":\"past_due\"}}", "paid")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"subscription\":{\"status\":\"active\"}}", "paid")
+        ("{\"status\":\"complete\",\"payment_status\":\"unpaid\",\"subscription\":{\"status\":\"incomplete\"}}", "waiting")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"payment_intent\":\"pi_1\"}", "paid")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"payment_intent\":{\"latest_charge\":{\"refunded\":false,\"amount_refunded\":900}}}", "paid")
+        ("{\"status\":\"complete\",\"payment_status\":\"paid\",\"payment_intent\":{\"latest_charge\":{\"refunded\":true,\"amount_refunded\":3600}}}", "refunded")
+        ("{}", "open")
+    ]
+    for c in cases { assert state_in(std.json.decode<std.json.Value>(c.0)?) == c.1 }
+    // Only these two are final for Stripe. The others can become active again.
+    for s in ["canceled", "incomplete_expired"] { assert over_in(std.json.decode<std.json.Value>("{\"subscription\":{\"status\":\"$s\"}}")?) }
+    for s in ["unpaid", "past_due", "paused", "incomplete", "trialing", "active"] { assert !over_in(std.json.decode<std.json.Value>("{\"subscription\":{\"status\":\"$s\"}}")?) }
+    for good in ["/", "/thanks", "/a/b"] { assert own_page(good) }
+    for bad in ["", "thanks", "//evil.example", "/_paid/x", "/\\evil.example", "https://evil.example", "/a\r\nx: y"] { assert !own_page(bad) }
+}
+
+priv fn sold(id: str, state: str, every: str, at: u64, checked: u64) -> Row {
+    Row { id: id.clone(), owner: "", at, body: "{\"item\":\"class\",\"label\":\"One class\",\"quantity\":1,\"cents\":1800,\"currency\":\"usd\",\"every\":\"$every\",\"state\":\"$state\",\"trial\":true,\"session\":\"cs_1\",\"checked\":$checked}" }
+}
+
+priv fn asked(rows: Vec<Row>, now: u64) -> str {
+    let ids: Vec<str> = []
+    for r in due(rows, now) { ids.push(r.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+test "Stripe is asked again at a pace that fits the order, and each order gets its turn" {
+    let now = 400 * DAY
+    // State, price, how old it is, how long ago it was asked about, and whether it is asked about now.
+    let cases: Vec<(str, str, u64, u64, bool)> = [
+        ("open", "once", HOUR, 6_000, true)
+        ("open", "once", HOUR, 4_000, false)
+        ("open", "once", 2 * DAY, 6_000, false)
+        ("paid", "once", 2 * DAY, HOUR / 2, false)
+        ("paid", "once", 2 * DAY, 2 * HOUR, true)
+        ("paid", "once", 90 * DAY, 2 * HOUR, false)
+        ("paid", "once", 90 * DAY, 25 * HOUR, true)
+        ("paid", "month", 90 * DAY, 2 * HOUR, true)
+        ("refunded", "once", 2 * DAY, 2 * HOUR, true)
+        // Unpaid, or saved by a server that didn't say why it ended.
+        ("ended", "month", 90 * DAY, 2 * HOUR, true)
+        ("ended", "month", 90 * DAY, HOUR / 2, false)
+        ("expired", "once", 90 * DAY, 90 * DAY, false)
+    ]
+    for c in cases { assert (asked([sold("a", c.0, c.1, now - c.2, now - c.3)], now) == "a") == c.4 }
+    // A cancelled subscription is final.
+    let over = sold("a", "ended", "month", now - 90 * DAY, now - 90 * DAY)
+    over.body = over.body.replace("\"trial\":true", "\"trial\":true,\"over\":true")
+    assert asked([over], now) == ""
+    let rows: Vec<Row> = []
+    for i in 0..8u64 { rows.push(sold("p$i", "paid", "once", now - 9 * DAY + i, now - (10 + i) * HOUR)) }
+    rows.push(sold("new", "open", "once", now - 60_000, now - 6_000))
+    assert asked(rows, now) == "new p7 p6 p5 p4"
+}
+
+test "one request asks Stripe about five orders at most, also when some are paid and some are not" {
+    let now = 400 * DAY
+    let (paid, unpaid) = (Vec<Row>.new(), Vec<Row>.new())
+    for i in 0..3u64 { paid.push(sold("p$i", "paid", "month", now - 90 * DAY, now - (10 + i) * HOUR)) }
+    for i in 0..8u64 { unpaid.push(sold("u$i", "ended", "month", now - 90 * DAY, now - (20 + i) * HOUR)) }
+    let ids: Vec<str> = []
+    for r in turns(paid, unpaid, now) { ids.push(r.id.clone()) }
+    assert std.text.join(ids, " ") == "p2 p1 p0 u7 u6"
+    assert turns([], unpaid, now).len() == 5
+}
+
+priv fn club() -> Rules {
+    let paid: Vec<str> = ["month", "book"]
+    Rules { public: true, data: vein.Data {
+        accounts: .Open
+        prices: [vein.Price { name: "month", label: "Membership", cents: 900, every: .Month }, vein.Price { name: "book", label: "The book", cents: 1800 }, vein.Price { name: "tea", label: "Tea", cents: 300 }]
+        tables: [vein.Table { name: "recipes", rule: .Site, paid: paid.clone() }, vein.Table { name: "talk", rule: .Posts, paid }]
+    } }
+}
+
+fn Browser.visit(mut b: Browser, db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, op: str, text: str) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    let r = answer(db, rules, Ask { op: op.clone(), text: text.clone(), session: b.session.clone(), from: b.from.clone() }, [])
+    if r.session is .Some(s) { b.session = s.clone() }
+    r
+}
+
+/// Puts one order of `owner` where Stripe last answered `ago` milliseconds before now.
+priv fn bought(db: std.sync.Shared<std.sync.Mutex<State>>, id: str, owner: str, item: str, state: str, trial: bool, ago: u64) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let every = if item == "month" { "month" } else { "once" }
+    let body = "{\"item\":\"$item\",\"label\":\"x\",\"quantity\":1,\"cents\":900,\"currency\":\"usd\",\"every\":\"$every\",\"state\":\"$state\",\"trial\":$trial,\"session\":\"cs_1\",\"checked\":${now_ms() - ago}}"
+    let row = Row { id: id.clone(), owner: owner.clone(), at: now_ms() - 2 * DAY, body }
+    let _ = change(db, { _s => Plan { changes: [Change { table: "_orders", row: row.clone() }], reply: answer_json("{}") } })?
+}
+
+test "a table that has to be paid for opens to who paid, for as long as it counts" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (visitor, ann, boss) = (Browser {}, Browser {}, Browser {})
+        let id = id_in(ann.visit(db, club(), "sign-up", person("ann@example.com")))
+        let made = boss.visit(db, club(), "sign-up", person("boss@example.com"))
+        assert manage(db, club(), "{\"op\":\"set-admin\",\"id\":\"${id_in(made)}\",\"admin\":true}").status == 200
+        let list = "{\"table\":\"recipes\"}"
+        // An admin needn't pay.
+        assert boss.visit(db, club(), "insert", insert("recipes")).status == 200
+        assert said(boss.visit(db, club(), "list", list)).contains("hello")
+        // Signing in and paying are told apart, and neither looks like an empty table.
+        let (nobody, unpaid) = (visitor.visit(db, club(), "list", list), ann.visit(db, club(), "list", list))
+        assert nobody.status == 401 && said(nobody) == "Sign in first."
+        assert unpaid.status == 402 && said(unpaid) == "This is only for people who paid for Membership or The book."
+
+        // What Ann bought, and whether it opens the table. No key is set, so Stripe never answers.
+        let cases: Vec<(str, str, bool, u64, u64)> = [
+            ("month", "paid", false, 1000, 200)
+            // Stripe doesn't answer: who is known to have paid stays in.
+            ("month", "paid", false, 3 * DAY, 200)
+            ("month", "ended", false, 1000, 402)
+            ("month", "waiting", false, 1000, 402)
+            ("month", "open", false, 1000, 402)
+            ("book", "paid", false, 1000, 200)
+            ("book", "refunded", false, 1000, 402)
+            // Another price, and a test payment in a published app.
+            ("tea", "paid", false, 1000, 402)
+            ("month", "paid", true, 1000, 402)
+        ]
+        for c in cases {
+            bought(db, "one", id, c.0, c.1, c.2, c.3)?
+            assert "${c.0} ${c.1} ${ann.visit(db, club(), "list", list).status}" == "${c.0} ${c.1} ${c.4}"
+        }
+        // The same test payment opens the table in a preview.
+        let preview = club()
+        preview.public = false
+        assert ann.visit(db, preview, "list", list).status == 200
+        // One that ended doesn't hide another that counts.
+        bought(db, "two", id, "book", "paid", false, 1000)?
+        assert ann.visit(db, club(), "list", list).status == 200
+        bought(db, "two", id, "book", "refunded", false, 1000)?
+        // A payment without an account, or by someone else, opens nothing.
+        bought(db, "three", "", "book", "paid", false, 1000)?
+        assert ann.visit(db, club(), "list", list).status == 402
+        assert visitor.visit(db, club(), "list", list).status == 401
+        assert visitor.visit(db, club(), "buy", "{\"price\":\"book\"}").status == 401
+        assert visitor.visit(db, club(), "buy", "{\"price\":\"tea\"}").status == 424
+        }
+    }
+}
+
+test "paying opens a table only as far as its rule goes" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let ann = Browser {}
+        let id = id_in(ann.visit(db, club(), "sign-up", person("ann@example.com")))
+        assert ann.visit(db, club(), "insert", insert("talk")).status == 402
+        bought(db, "one", id, "month", "paid", false, 1000)?
+        assert ann.visit(db, club(), "insert", insert("recipes")).status == 403
+        let row = id_in(ann.visit(db, club(), "insert", insert("talk")))
+        let edit = "{\"table\":\"talk\",\"id\":\"$row\",\"row\":\"{}\"}"
+        assert ann.visit(db, club(), "update", edit).status == 200
+        bought(db, "one", id, "month", "ended", false, 1000)?
+        for op in ["insert", "update", "delete"] { assert ann.visit(db, club(), op, edit).status == 402 }
+        // Whether a row exists isn't told either.
+        assert ann.visit(db, club(), "update", "{\"table\":\"talk\",\"id\":\"none\",\"row\":\"{}\"}").status == 402
+        }
+    }
+}
+
+test "a table can only ask for a price that someone can pay" {
+    let d = club().data
+    assert d.problem() == ""
+    d.tables[0].paid = ["gold"]
+    assert d.problem().contains("\"gold\", which isn't a declared price")
+    d.tables[0].paid = ["book"]
+    d.tables[0].rule = .Inbox
+    assert d.problem().contains("Only admins read")
+    let alone = vein.Data { prices: [vein.Price { name: "book", label: "The book", cents: 1800 }], tables: [vein.Table { name: "recipes", rule: .Site, paid: ["book"] }] }
+    assert alone.problem().contains("set accounts")
+}

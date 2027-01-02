@@ -1,0 +1,219 @@
+/// Email, through Resend and the account of the person who runs the app. The app declares each email
+/// with its words, so nobody can make this server send words or reach people of their choosing.
+/// A preview sends nothing: it keeps what it would have sent, for Lovablood's Emails screen.
+namespace heart
+
+/// The key of the owner's Resend account, the sender, and where the owner reads mail.
+@derive(std.Json)
+pub struct Mail { pub key: str = "", pub from: str = "", pub owner: str = "" }
+
+/// One email in the record. `text` is kept only in a preview.
+@derive(std.Json)
+pub struct Letter { pub name: str, pub to: str, pub subject: str, pub text: str = "", pub state: str }
+
+const LETTERS: u64 = 100
+
+/// `{field}` becomes the row's field. A long one is cut, and a missing one is left out.
+pub fn worded(text: str, row: str) -> str {
+    let v = std.json.decode<std.json.Value>(row) ?? std.json.Value.Null
+    let out = ""
+    let parts = text.split("{")
+    out.push(parts[0])
+    for i in 1..parts.len() {
+        let end = parts[i].find("}") ?? { out.push("{${parts[i]}"); continue }
+        let x = v.get(parts[i][0..end]) ?? std.json.Value.Str("")
+        let said = if x.as_str() is .Some(s) { s } else { x.encode() }
+        out.push(said[0..said.floor_char_boundary(std.num.min(said.len(), 2000))])
+        out.push(parts[i][end + 1..parts[i].len()])
+    }
+    out
+}
+
+priv fn one_line(s: str) -> str {
+    let out = s.replace("\r", " ").replace("\n", " ").trim()
+    out[0..out.floor_char_boundary(std.num.min(out.len(), 200))].clone()
+}
+
+/// Sends what the app declared for a new row of `table`. The row is saved whatever happens here.
+priv fn notify(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, table: str, row: Row)
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    for e in rules.data.emails {
+        if e.table != table { continue }
+        let to = if e.to == .Owner { rules.mail.owner.clone() } else { who.email.clone() }
+        // Nobody signed in for this row, so there is no address that belongs to anyone.
+        if e.to == .Member && to.len() == 0 { continue }
+        let _ = send(db, rules, e.name, to, worded(e.subject, row.body), worded(e.text, row.body)) catch { Down { .. } => false }
+    }
+}
+
+/// What became of an email. `Refused` is one that would be refused again, and `Failed` one that can go out later.
+enum Sent { Yes, Preview, NotSetUp, HeldBack, Refused(str), Failed(str) }
+
+priv fn said_of(s: Sent) -> str {
+    match s { .Yes => "sent", .Preview => "preview", .NotSetUp => "not set up", .HeldBack => "held back: too many in an hour", .Refused(why) | .Failed(why) => "failed: $why" }
+}
+
+/// Hands one email to Resend. For a day, Resend sends only one of all that have the same `key`.
+priv fn deliver(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, to: str, line: str, text: str, key: str) -> Sent
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    if !rules.public { return .Preview }
+    if rules.mail.key.len() == 0 || rules.mail.from.len() == 0 || to.len() == 0 { return .NotSetUp }
+    if !allow(db, "mail to $to", 20, 3600) || !allow(db, "mail", 300, 3600) { return .HeldBack }
+    let body = "{\"from\":${std.json.encode(rules.mail.from)},\"to\":[${std.json.encode(to)}],\"subject\":${std.json.encode(line)},\"text\":${std.json.encode(text)}}"
+    let r = curl("POST", "https://api.resend.com/emails", ["authorization: Bearer ${rules.mail.key}", "content-type: application/json", "idempotency-key: $key"], .Some(std.bytes.of_str(body)), 20)
+    // The same key with other words: an earlier try went out, and its row was edited since.
+    if r.status == 200 || r.status == 201 || (r.status == 409 && told(r, "name") == "invalid_idempotent_request") { return .Yes }
+    if r.status == 0 { return .Failed("Resend didn't answer") }
+    let why = one_line(told(r, "message"))
+    if r.status == 400 || r.status == 422 { .Refused(why) } else { .Failed(why) }
+}
+
+/// Puts an email into the record, together with what else has to be written once it went out.
+priv fn record(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, name: str, to: str, line: str, text: str, state: str, also: Vec<Change>)
+    needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down }
+{
+    let letter = Letter { name: name.clone(), to: to.clone(), subject: line.clone(), text: if rules.public { "" } else { text.clone() }, state: state.clone() }
+    let row = Row { id: random_hex(12)?, owner: "", at: now_ms(), body: std.json.encode(letter) }
+    let _ = change(db, { s =>
+        let out: Vec<Change> = [Change { table: "_mail", row: row.clone() }]
+        for c in also { out.push(c.clone()) }
+        let old = s.rows("_mail")
+        for i in 0..old.len() { if i + LETTERS <= old.len() { out.push(Change { table: "_mail", gone: true, row: old[i].clone() }) } }
+        Plan { changes: move out, reply: answer_json("{}") }
+    })?
+}
+
+/// Whether the email went out, or would have from a published app.
+priv fn send(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, name: str, to: str, subject: str, text: str) -> bool
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down }
+{
+    let line = one_line(subject)
+    let sent = deliver(db, rules, to, line, text, random_hex(16)?)
+    record(db, rules, name, to, line, text, said_of(sent), [])?
+    sent is .Yes | .Preview
+}
+
+/// What another company's answer says went wrong.
+priv fn told(r: Answer, field: str) -> str {
+    let v = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(r.body)) ?? std.json.Value.Null
+    let x = v.get(field) ?? return "status ${r.status}"
+    x.as_str() ?? "status ${r.status}"
+}
+
+// Codes by email
+
+/// A code that was sent, kept only as a hash. Its row's id says whom it is for.
+@derive(std.Json)
+struct Code { code: str, until: u64 }
+
+const CODE_MS: u64 = 900_000
+
+priv fn can_send(rules: Rules) -> bool { !rules.public || (rules.mail.key.len() > 0 && rules.mail.from.len() > 0) }
+
+/// Makes a code for `id`, which replaces the one before.
+priv fn new_code(db: std.sync.Shared<std.sync.Mutex<State>>, table: str, id: str) -> str needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let code = ""
+    for b in std.sys.Random.bytes(8) catch { _ => fail Down {} } { code.push_byte(48u8 + b % 10u8) }
+    let now = now_ms()
+    let row = Row { id: id.clone(), owner: "", at: now, body: std.json.encode(Code { code: digest("$id $code"), until: now + CODE_MS }) }
+    let _ = change(db, { s =>
+        let out: Vec<Change> = [Change { table: table.clone(), row: row.clone() }]
+        for r in s.rows(table) { if r.id != row.id && r.at + CODE_MS < now { out.push(Change { table: table.clone(), gone: true, row: r.clone() }) } }
+        Plan { changes: move out, reply: answer_json("{}") }
+    })?
+    code
+}
+
+/// The kept code of `id`, when `given` is that code and it isn't too old.
+priv fn code_row(s: State, table: str, id: str, given: str, now: u64) -> Option<Row> {
+    let r = s.row(table, id) ?? return .None
+    let x = std.json.decode<Code>(r.body) catch { _ => return .None }
+    if x.until < now || !std.crypto.ct_eq(std.bytes.of_str(x.code), std.bytes.of_str(digest("$id ${given.trim()}"))) { return .None }
+    .Some(r)
+}
+
+// A forgotten password
+
+/// Sends a code to someone who has an account. The answer is the same for an address that has none.
+priv fn forgot(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask, email: str) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down }
+{
+    if !rules.data.resets { return refuse(404, "This app can't send a new password. Ask the owner for one.") }
+    if !can_send(rules) { return refuse(503, "This app can't send email yet. Ask the owner for a new password.") }
+    if !allow(db, "forgot ${a.from}", 10, 3600) || !allow(db, "forgot to $email", 4, 3600) { return refuse(429, "Too many tries. Wait an hour.") }
+    if look(db, { s => row_by_email(s, email) })? is .None { return answer_json("{}") }
+    let code = new_code(db, "_resets", digest(email))?
+    let _ = send(db, rules, "new password", email, "Your code for ${rules.title}", "Your code is $code. It works for 15 minutes.\n\nIf you didn't ask for a new password, ignore this email. Nothing has changed.")?
+    answer_json("{}")
+}
+
+/// Sets a new password with the code from the email, and signs in.
+priv fn reset(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask, email: str, code: str, next: str) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down }
+{
+    if !rules.data.resets { return refuse(404, "This app can't send a new password. Ask the owner for one.") }
+    let why = weak(next)
+    if why.len() > 0 { return refuse(400, why) }
+    if !allow(db, "reset ${a.from}", 20, 3600) || !allow(db, "reset to $email", 10, 3600) { return refuse(429, "Too many tries. Wait an hour.") }
+    let salt = random_hex(16)?
+    let hash = hashed(next, salt)?
+    let now = now_ms()
+    let no = refuse(401, "That code is wrong or too old. Ask for a new one.")
+    let token = random_hex(32)?
+    change(db, { s =>
+        let .Some(r) = code_row(s, "_resets", digest(email), code, now) else { return Plan { reply: no.clone() } }
+        let .Some(found) = row_by_email(s, email) else { return Plan { reply: no.clone() } }
+        // The code came by email, so it shows whose address this is too.
+        let user = address_confirmed(found)
+        let out = end_sessions(s, user.id, true, now)
+        out.push(with_password(user, salt, hash))
+        out.push(Change { table: "_resets", gone: true, row: r })
+        out.push(Change { table: "_sessions", row: Row { id: digest(token), owner: user.id.clone(), at: now, body: std.json.encode(Session { user: user.id.clone(), until: now + SESSION_MS }) } })
+        Plan { changes: move out, reply: Reply { body: std.bytes.of_str(std.json.encode(user_in(rules, user))), session: .Some(token.clone()) } }
+    })?
+}
+
+// A new person's address
+
+/// What someone reads who has to confirm their address first.
+priv fn unconfirmed_words(rules: Rules, who: vein.User) -> str {
+    if can_send(rules) { "Confirm your email address first: enter the code we sent to ${who.email}, or ask for a new one." }
+    else { "Confirm your email address first. This app can't send you the code yet, so ask its owner." }
+}
+
+/// Whether the code went out. Where email isn't set up, the record of emails says so to the owner.
+priv fn send_code(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, user: str, email: str) -> bool
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down }
+{
+    let code = new_code(db, "_confirms", user)?
+    send(db, rules, "confirm address", email, "Your code for ${rules.title}", "Your code is $code. It works for 15 minutes.\n\nIf you didn't sign up, ignore this email.")?
+}
+
+priv fn send_again(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down }
+{
+    if who.id.len() == 0 { return refuse(401, "Sign in first.") }
+    if !who.unconfirmed { return answer_json("{}") }
+    if !can_send(rules) { return refuse(503, "This app can't send email yet. Ask its owner.") }
+    if !allow(db, "code ${a.from}", 10, 3600) || !allow(db, "code to ${who.id}", 4, 3600) { return refuse(429, "Too many codes. Wait an hour.") }
+    if send_code(db, rules, who.id, who.email)? { answer_json("{}") } else { refuse(502, "The email didn't go out. Try again later.") }
+}
+
+priv fn confirm(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down }
+{
+    if who.id.len() == 0 { return refuse(401, "Sign in first.") }
+    if !who.unconfirmed { return answer_json(std.json.encode(who)) }
+    let q = std.json.decode<vein.PersonAsk>(a.text) catch { _ => return refuse(400, "That request isn't valid.") }
+    if !allow(db, "confirm ${a.from}", 20, 3600) || !allow(db, "confirm ${who.id}", 10, 3600) { return refuse(429, "Too many tries. Wait an hour.") }
+    let now = now_ms()
+    let no = refuse(400, "That code is wrong or too old. Ask for a new one.")
+    change(db, { s =>
+        let .Some(r) = code_row(s, "_confirms", who.id, q.password, now) else { return Plan { reply: no.clone() } }
+        let .Some(found) = s.row("_users", who.id) else { return Plan { reply: no.clone() } }
+        let user = address_confirmed(found)
+        Plan { changes: [Change { table: "_users", row: user.clone() }, Change { table: "_confirms", gone: true, row: r }], reply: answer_json(std.json.encode(user_in(rules, user))) }
+    })?
+}

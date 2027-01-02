@@ -1,0 +1,311 @@
+/// Taking a copy of an app's data and putting it back, also when the server stops, somebody else writes, or the
+/// text was made by a stranger.
+namespace heart
+
+/// All parts of the data, as Lovablood asks for them, and the change they belong to.
+priv fn copy_of(db: std.sync.Shared<std.sync.Mutex<State>>, on: Rules) -> (Vec<Shelf>, u64) needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { std.json.Bad } {
+    let (out, next, seq) = (Vec<Shelf>.new(), 0u64, 0u64)
+    loop {
+        let p = std.json.decode<BackupPart>(said(manage(db, on, "{\"op\":\"backup-rows\",\"seq\":$seq,\"skip\":$next}")))?
+        for x in p.shelves {
+            let at = out.find_index({ o => o.name == x.name }) ?? out.len()
+            if at == out.len() { out.push(Shelf { name: x.name.clone(), rows: [] }) }
+            for r in x.rows { out[at].rows.push(r.clone()) }
+        }
+        seq = p.seq
+        next = p.next
+        if !p.more { return (out, seq) }
+    }
+}
+
+priv fn as_text(all: Vec<Shelf>) -> str { std.json.encode(Shelves { shelves: all.clone() }) }
+
+/// Sends the text in two pieces.
+priv fn send_text(mark: str, text: str) needs { Bucket } {
+    let half = text.floor_char_boundary(text.len() / 2)
+    assert keep_piece("text-$mark-0", std.bytes.of_str(text[0..half])).status == 200
+    assert keep_piece("text-$mark-1", std.bytes.of_str(text[half..text.len()])).status == 200
+}
+
+priv fn back_ask(mark: str, seq: u64, text: str) -> str { "{\"op\":\"backup-in\",\"id\":\"$mark\",\"seq\":$seq,\"parts\":2,\"sha\":\"${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}\"}" }
+
+priv fn put_rows(db: std.sync.Shared<std.sync.Mutex<State>>, changes: Vec<Change>) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let _ = change(db, { _s => Plan { changes: changes.clone(), reply: answer_json("{}") } })?
+}
+
+priv fn take_row(db: std.sync.Shared<std.sync.Mutex<State>>, table: str, id: str) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    put_rows(db, [Change { table: table.clone(), gone: true, row: Row { id: id.clone(), owner: "", at: 0, body: "{}" } }])?
+}
+
+priv fn an_order(id: str, owner: str, state: str) -> Change {
+    Change { table: "_orders", row: Row { id: id.clone(), owner: owner.clone(), at: 5, body: std.json.encode(Order { item: "book", label: "The book", quantity: 1, cents: 900, currency: "usd", every: "once", state: state.clone(), trial: false, session: "cs_1", checked: 1 }) } }
+}
+
+test "what was deleted, changed and added since is undone, in the old order and in one change" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let (db, other) = (new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move db)
+        defer std.sync.Shared.release_mutex(move other)
+        let ann = Browser {}
+        assert ann.ask(db, "sign-up", person("ann@example.com")).status == 200
+        assert manage(db, rules(), import_ask("00000000000000aa", "site", 0, 300)).status == 200
+        // A table that the app doesn't declare any more is part of its data too.
+        put_rows(db, [Change { table: "former", row: Row { id: "f", owner: "", at: 1, body: "{\"x\":1}" } }])?
+        let (was, _) = copy_of(db, rules())?
+        let text = as_text(was)
+        assert !text.contains(ann.session) && !text.contains("_sessions")
+
+        take_row(db, "site", "00000000000000aa100100")?
+        take_row(db, "former", "f")?
+        assert manage(db, rules(), "{\"op\":\"update\",\"table\":\"site\",\"id\":\"00000000000000aa100007\",\"row\":\"{}\"}").status == 200
+        assert manage(db, rules(), import_ask("00000000000000bb", "site", 900, 20)).status == 200
+        assert ann.ask(db, "insert", insert("wall")).status == 200
+        let mark = "00000000000000c1"
+        send_text(mark, text)
+        let seq = seq_of(db)?
+        assert said(manage(db, rules(), "{\"op\":\"backup-done\",\"id\":\"$mark\"}")) == "{\"done\":false}"
+        let r = manage(db, rules(), back_ask(mark, seq, text))
+        assert r.status == 200 && seq_of(db)? == seq + 1
+        let (now, _) = copy_of(db, rules())?
+        for x in was { assert rows_in(now, x.name) == x.rows }
+        assert rows_in(now, "wall").len() == 0
+        // The size is counted anew, and a server that reads the entries sees the same.
+        let (bytes, all) = look(db, { s => (s.bytes, std.json.encode(s.shelves)) })?
+        assert look(other, { s => (s.bytes, std.json.encode(s.shelves)) })? == (bytes, all)
+        let counted: u64 = 0
+        for x in look(db, { s => s.shelves.clone() })? { for y in x.rows { counted += size_of(y) } }
+        assert counted == bytes
+        // The old password works, and the old session doesn't.
+        assert ann.ask(db, "me", "").status == 401
+        assert ann.ask(db, "sign-in", person("ann@example.com")).status == 200
+        // Asked again, it changes nothing, whatever happened since.
+        assert manage(db, rules(), import_ask("00000000000000cc", "site", 0, 1)).status == 200
+        assert manage(db, rules(), back_ask(mark, seq, text)).status == 200
+        assert look(db, { s => s.count("site") })? == 301
+        assert said(manage(db, rules(), "{\"op\":\"backup-done\",\"id\":\"$mark\"}")) == "{\"done\":true}"
+        assert manage(db, rules(), "{\"op\":\"backup-tidy\"}").status == 200
+        assert (Bucket.last("restore/") ?? "x") == ""
+        }
+    }
+}
+
+test "it is all back or nothing is, also when the server stops or somebody writes at that moment" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let (one, two, three) = (new_store(), new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move one)
+        defer std.sync.Shared.release_mutex(move two)
+        defer std.sync.Shared.release_mutex(move three)
+        let mark = "00000000000000c1"
+        let (text, seq) = provide { Folder(dir) } {
+            assert manage(one, rules(), import_ask("00000000000000aa", "site", 0, 300)).status == 200
+            let text = as_text(copy_of(one, rules())?.0)
+            for i in 0..200u64 { take_row(one, "site", "00000000000000aa${100_000 + i}")? }
+            // Another part than the text says, a part that is missing, and another state than the caller saw.
+            send_text(mark, text)
+            let seq = seq_of(one)?
+            assert manage(one, rules(), back_ask(mark, seq, "$text ")).status == 400
+            assert manage(one, rules(), back_ask("00000000000000c2", seq, text)).status == 400
+            assert said(manage(one, rules(), back_ask(mark, seq - 1, text))) == MOVED_ON
+            // Another server saves a row, and this one hasn't heard of it.
+            assert manage(two, rules(), import_ask("00000000000000dd", "wall", 0, 1)).status == 200
+            let r = manage(one, rules(), back_ask(mark, seq, text))
+            assert r.status == 409 && said(r) == MOVED_ON
+            assert look(one, { s => (s.count("site"), s.count("wall")) })? == (100, 1)
+            (text, seq + 1)
+        }
+        // It stops before the entry is written, and then after it but before anyone hears of it.
+        provide { Halts(dir, false) } { assert manage(one, rules(), back_ask(mark, seq, text)).status == 503 }
+        provide { Folder(dir) } { assert look(two, { s => (s.count("site"), s.count("wall")) })? == (100, 1) }
+        provide { Halts(dir, true) } { assert manage(one, rules(), back_ask(mark, seq, text)).status == 503 }
+        provide { Folder(dir) } {
+            assert look(three, { s => (s.count("site"), s.count("wall"), s.seq) })? == (300, 0, seq + 1)
+            assert manage(one, rules(), back_ask(mark, seq, text)).status == 200
+            assert seq_of(one)? == seq + 1
+        }
+    }
+}
+
+/// A folder where the answer to a new entry gets lost. `kept` says whether it was written all the same.
+layer Halts(dir: str, kept: bool): Bucket needs { std.sys.Fs, std.sys.Random } {
+    fn put(name: str, bytes: Vec<u8>) -> Put {
+        if kept { let _ = put_in(dir, name, bytes) }
+        .Lost
+    }
+    fn get(name: str) -> Got {
+        let there = std.sys.Fs.exists(std.path.join(dir, name)) ?? true
+        if !there { return .Nothing }
+        if name.starts_with("log/") { return .Lost }
+        .Found { bytes: std.sys.Fs.read(std.path.join(dir, name)) catch { _ => return .Lost } }
+    }
+    fn drop_file(_name: str) {}
+    fn last(_prefix: str) -> Option<str> { .Some("") }
+}
+
+test "nobody's newer password, lost rights or order goes back" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (ann, bob, late, buyer) = (Browser {}, Browser {}, Browser {}, Browser {})
+        let a = id_in(ann.ask(db, "sign-up", person("ann@example.com")))
+        let b = id_in(bob.ask(db, "sign-up", person("bob@example.com")))
+        assert manage(db, rules(), "{\"op\":\"set-admin\",\"id\":\"$a\",\"admin\":true}").status == 200
+        put_rows(db, [an_order("o1", a, "paid"), an_order("o2", a, "paid")])?
+        let text = as_text(copy_of(db, rules())?.0)
+
+        // Since then Ann got another password and isn't an admin, and Bob was deleted and came again and paid.
+        assert ann.ask(db, "password", "{\"password\":\"correct horse\",\"next\":\"battery staple\"}").status == 200
+        assert manage(db, rules(), "{\"op\":\"set-admin\",\"id\":\"$a\",\"admin\":false}").status == 200
+        assert manage(db, rules(), "{\"op\":\"delete-user\",\"id\":\"$b\"}").status == 200
+        let again = id_in(bob.ask(db, "sign-up", person("bob@example.com")))
+        let c = id_in(late.ask(db, "sign-up", person("late@example.com")))
+        let d = id_in(buyer.ask(db, "sign-up", person("buyer@example.com")))
+        put_rows(db, [an_order("o1", a, "refunded"), an_order("o3", d, "paid"), an_order("o4", again, "paid"), an_order("o5", c, "open")])?
+        take_row(db, "_orders", "o2")?
+        let mark = "00000000000000c1"
+        send_text(mark, text)
+        assert manage(db, rules(), back_ask(mark, seq_of(db)?, text)).status == 200
+
+        assert ann.ask(db, "sign-in", person("ann@example.com")).status == 401
+        let r = ann.ask(db, "sign-in", "{\"email\":\"ann@example.com\",\"password\":\"battery staple\"}")
+        assert r.status == 200 && said(r).contains("\"admin\":false")
+        let ids: Vec<str> = []
+        for x in look(db, { s => s.rows("_users") })? { ids.push(x.id.clone()) }
+        assert ids == [a.clone(), b.clone(), d.clone()]
+        assert buyer.ask(db, "sign-in", person("buyer@example.com")).status == 200
+        let orders: Vec<str> = []
+        for x in look(db, { s => s.rows("_orders") })? { orders.push("${x.id} ${x.owner} ${(order_in(x) ?? fail Down {}).state}") }
+        assert orders == ["o1 $a refunded", "o3 $d paid", "o4 $b paid", "o5 $c open", "o2 $a paid"]
+        }
+    }
+}
+
+test "rows that come back bring no reminder for a time that has come, and no second summary" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir), std.sys.Clock.Test } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        // Only a published app sends, and without a key this test can see what it would have sent.
+        let on = studio_rules()
+        let live = studio_rules()
+        live.public = true
+        on.data.jobs.retain({ j => j.name != "old" })
+        live.data.jobs.retain({ j => j.name != "old" })
+        go_to(NOON)?
+        put_row(db, "_users", "ann", "", std.json.encode(Person { email: "ann@example.com", salt: "s", hash: std.text.repeat("a", 64) }))?
+        let _ = round(db, on, false)?
+        go_to("2027-01-04T12:10:00Z")?
+        book(db, "told", "ann", "2027-01-04T13:30")?
+        book(db, "missed", "ann", "2027-01-05T09:30")?
+        book(db, "coming", "ann", "2027-01-05T20:30")?
+        book(db, "waits", "ann", "2027-01-05T10:20")?
+        go_to("2027-01-04T14:00:00Z")?
+        let _ = round(db, on, false)?
+        go_to("2027-01-05T08:00:00Z")?
+        let _ = round(db, on, false)?
+        let sent = letters(db)?
+        assert sent == ["ann@example.com: Today, told", "owner@example.com: 4 new"]
+        let text = as_text(copy_of(db, live)?.0)
+        for id in ["told", "missed", "coming"] { take_row(db, "bookings", id)? }
+        // What is remembered of a row goes with it, so only the backup can say that it must stay quiet.
+        go_to("2027-01-05T09:00:00Z")?
+        let _ = round(db, on, false)?
+        assert look(db, { s => s.count(REMINDED) })? == 0
+        go_to("2027-01-05T10:30:00Z")?
+        let mark = "00000000000000c1"
+        send_text(mark, text)
+        assert manage(db, live, back_ask(mark, seq_of(db)?, text)).status == 200
+        assert look(db, { s => (s.count("bookings"), s.count("_mail")) })? == (4, 2)
+        go_to("2027-01-05T11:00:00Z")?
+        let _ = round(db, on, false)?
+        // The one that never went away is reminded of as always, and so is the one whose time is still to come.
+        assert letters(db)? == ["ann@example.com: Today, told", "owner@example.com: 4 new", "ann@example.com: Today, waits"]
+        go_to("2027-01-06T08:00:00Z")?
+        let _ = round(db, on, false)?
+        assert letters(db)? == ["ann@example.com: Today, told", "owner@example.com: 4 new", "ann@example.com: Today, waits", "ann@example.com: Today, coming"]
+        }
+    }
+}
+
+priv fn unfit(shelf: str, id: str, body: str) -> str {
+    let text = "{\"shelves\":[{\"name\":\"$shelf\",\"rows\":[{\"id\":${std.json.encode(id)},\"owner\":\"\",\"at\":1,\"body\":${std.json.encode(body)}}]}]}"
+    let _ = read_shelves(text) catch { Unfit { why } => return why.clone() }
+    ""
+}
+
+test "nothing that a stranger wrote into a backup gets through" {
+    let (file, hash) = (std.text.repeat("a", 32), std.text.repeat("b", 64))
+    let about = "{\"name\":\"a.png\",\"kind\":\"image/png\",\"size\":5}"
+    let someone = "{\"email\":\"a@b.co\",\"salt\":\"s\",\"hash\":\"$hash\"}"
+    let order = "{\"item\":\"a\",\"label\":\"A\",\"quantity\":1,\"cents\":5,\"currency\":\"usd\",\"every\":\"once\",\"state\":\"paid\",\"trial\":false,\"session\":\"cs_1\",\"back\":\"/\",\"checked\":1}"
+    assert unfit("posts", "a", "{\"n\":1}") == ""
+    assert unfit("_files", file, about) == ""
+    assert unfit("_users", "a", someone) == ""
+    assert unfit("_orders", "a", order) == ""
+    for name in ["_sessions", "_jobs", "_mail", "_visits", "_restored", "Posts", "", "../x", "a b"] { assert unfit(name, "a", "{}") != "" }
+    for id in ["", "../../x", "a/b", "a\\\"b", std.text.repeat("a", 65)] { assert unfit("posts", id, "{}") != "" }
+    for body in ["", "[1]", "5", "{", "{\"a\":\"${std.text.repeat("x", 64_001)}\"}"] { assert unfit("posts", "a", body) != "" }
+    // What the server keeps itself can't come in as a field.
+    let quiet = read_shelves("{\"shelves\":[{\"name\":\"posts\",\"rows\":[{\"id\":\"a\",\"owner\":\"\",\"at\":1,\"body\":\" { \\\"owner\\\": \\\"x\\\", \\\"n\\\": 1 } \"}]}]}")?
+    assert quiet[0].rows[0].body == "{\"n\":1}"
+    for bad in [about.replace("a.png", "../a"), about.replace("image/png", "text/html\\r\\nx: y"), about.replace("5", "0"), about.replace("5", "10000001")] { assert unfit("_files", file, bad) != "" }
+    for id in ["a", "${std.text.repeat("a", 30)}/x"] { assert unfit("_files", id, about) != "" }
+    for bad in [someone.replace("a@b.co", "A@b.co"), someone.replace("a@b.co", "nobody"), someone.replace(hash, "")] { assert unfit("_users", "a", bad) != "" }
+    for bad in [order.replace("cs_1", "cs_1/../../x"), order.replace("cs_1", "x"), order.replace("\"/\"", "\"//evil.example\""), order.replace("\"/\"", "\"https://evil.example\""), order.replace("\"paid\"", "\"free\"")] { assert unfit("_orders", "a", bad) != "" }
+    let twice = "{\"id\":\"a\",\"owner\":\"\",\"at\":1,\"body\":\"{}\"}"
+    for text in ["", "{\"shelves\":[{\"name\":\"a\",\"rows\":[$twice,$twice]}]}", "{\"shelves\":[{\"name\":\"a\",\"rows\":[]},{\"name\":\"a\",\"rows\":[]}]}", "{\"shelves\":[{\"name\":\"a\",\"rows\":[${twice.replace("\"at\":1", "\"at\":18446744073709551615")}]}]}"] {
+        let ok = try { let _ = read_shelves(text)?; true } catch { Unfit { .. } => false }
+        assert !ok
+    }
+    let same = "{\"shelves\":[{\"name\":\"_users\",\"rows\":[{\"id\":\"a\",\"owner\":\"\",\"at\":1,\"body\":${std.json.encode(someone)}},{\"id\":\"b\",\"owner\":\"\",\"at\":1,\"body\":${std.json.encode(someone)}}]}]}"
+    let why = try { let _ = read_shelves(same)?; "" } catch { Unfit { why } => why.clone() }
+    assert why == "Two accounts have the same email."
+}
+
+test "a backup with more rows than an app can hold is refused before it is sent" {
+    let long = std.json.encode("{\"text\":\"${std.text.repeat("x", 60_000)}\"}")
+    let rows: Vec<str> = []
+    for i in 0..1100u64 { rows.push("{\"id\":\"r$i\",\"owner\":\"\",\"at\":1,\"body\":$long}") }
+    let why = try { let _ = read_shelves("{\"shelves\":[{\"name\":\"posts\",\"rows\":[${std.text.join(rows, ",")}]}]}")?; "" } catch { Unfit { why } => why.clone() }
+    assert why == "Its rows are more than an app can hold, which is 64 MB."
+}
+
+test "a piece of a backup has one of two kinds of names, and leads nowhere else" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        for bad in ["", "file-../../x", "file-", "log-1", "text-0000000000000001", "text-x-1", "text-0000000000000001-1000", "text-0000000000000001-x", "text-0000000000000001-../1"] { assert keep_piece(bad, [1]).status == 400 }
+        assert !(std.sys.Fs.exists(dir)?)
+        let id = std.text.repeat("a", 32)
+        assert keep_piece("file-$id", []).status == 413
+        assert keep_piece("file-$id", [1, 2]).status == 200
+        // A file that is there stays as it is.
+        assert keep_piece("file-$id", [3]).status == 200
+        assert (match Bucket.get("files/$id") { .Found { bytes } => bytes.len(), _ => 0 }) == 2
+        }
+    }
+}
+
+test "many changes at once come to the same as one after the other" {
+    let (one, many) = (State {}, State {})
+    let changes: Vec<Change> = []
+    let n: u64 = 7
+    for i in 0..600u64 {
+        n = (n * 1103515245 + 12345) % 2147483648
+        changes.push(Change { table: if n % 3 == 0 { "a" } else { "b" }, gone: n % 4 == 0, row: Row { id: "${n / 64 % 40}", owner: "", at: i, body: std.text.repeat("x", n / 8 % 9) } })
+    }
+    for c in changes { one.apply([c.clone()]) }
+    many.apply(changes)
+    assert one.bytes == many.bytes
+    for name in ["a", "b"] { assert one.rows(name) == many.rows(name) && many.count(name) > 5 }
+}

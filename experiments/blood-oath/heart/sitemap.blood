@@ -1,0 +1,114 @@
+/// The app's sitemap: its fixed pages, and a page for each row of the tables in `row_pages`.
+namespace heart
+
+/// The page that one row fills. `path` is encoded. `changed` is 0 where nobody knows when the row changed.
+pub struct Found { pub path: str, pub changed: u64 }
+
+/// How many addresses one file holds. The format allows 50,000 in 50 MB. With the longest addresses that is
+/// more than 50 MB, and 20,000 of them are always less.
+const IN_ONE: u64 = 20_000
+/// How many files the format allows in one list.
+const MOST_FILES: u64 = 50_000
+/// The longest address below the site's own. The format allows 2,048 letters for both.
+const LONGEST_PATH: u64 = 1_700
+/// With more data than this, the pages are looked up again after ten seconds at the earliest.
+const QUICK_BYTES: u64 = 1_000_000
+
+/// What stands in a row's address in place of the star, or `.None` when the row has nothing that fits.
+priv fn part_of(r: Row, field: str) -> Option<str> {
+    if field == "id" { return .Some(vein.to_part(r.id)) }
+    let v = std.json.decode<std.json.Value>(r.body) catch { _ => return .None }
+    let x = v.get(field) ?? return .None
+    let text = if x.as_str() is .Some(s) { s.clone() } else if x is .Number { .. } { x.encode() } else { return .None }
+    // Encoded or not, browsers read a dot or two as a step in the address, and this server opens nothing with a
+    // slash in one part.
+    if text.trim().len() == 0 || text == "." || text == ".." || text.contains("/") { .None } else { .Some(vein.to_part(text)) }
+}
+
+/// Every address once, oldest row first. Only what a stranger may read, by the same rule that answers one.
+priv fn State.find_pages(s: State, data: vein.Data) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if data.hidden { return out }
+    let seen = std.Set.new<str>()
+    let nobody = vein.User {}
+    for p in data.row_pages {
+        let at = data.tables.find_index({ t => t.name == p.table }) ?? continue
+        if data.tables[at].paid.len() > 0 { continue }
+        for shelf in s.shelves {
+            if shelf.name != p.table { continue }
+            for r in shelf.rows {
+                if !may_read(data.tables[at].rule, nobody, r) { continue }
+                let path = "${p.path[0..p.path.len() - 1]}${part_of(r, p.field) ?? continue}"
+                if path.len() <= LONGEST_PATH && seen.insert(path.clone()) { out.push(Found { path, changed: r.changed }) }
+            }
+        }
+    }
+    out
+}
+
+/// How many pages the rows fill.
+pub fn State.count_pages(mut s: State, rules: Rules, now: u64) -> u64 {
+    s.find_again(rules, now)
+    s.found.len()
+}
+
+/// Looks the pages up, which reads every row. So they are kept until the data changes.
+priv fn State.find_again(mut s: State, rules: Rules, now: u64) {
+    if rules.data.row_pages.len() == 0 { return }
+    if s.found_ns > 0 && (s.found_seq == s.seq || (s.bytes > QUICK_BYTES && now - s.found_ns < 10_000_000_000)) { return }
+    s.found = s.find_pages(rules.data)
+    s.found_seq = s.seq
+    s.found_ns = now
+}
+
+/// The file at `/sitemap.xml`. When there are too many addresses for one, it lists the parts, and `part` is one of them.
+pub fn sitemap(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, part: Option<u64>) -> Reply needs { Bucket, std.sys.Clock } {
+    if rules.data.hidden { return refuse(404, "") }
+    // A list with pages missing would tell search engines that those are gone, so there is none for now.
+    written(db, rules, part) catch { Down { .. } => refuse(503, "The data can't be reached right now. Try again.") }
+}
+
+priv fn written(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, part: Option<u64>) -> Reply needs { Bucket, std.sys.Clock } fails { Down } {
+    if (part ?? 1) == 0 || (part ?? 1) > MOST_FILES { return refuse(404, "There is no such part.") }
+    let now = std.sys.Clock.now()
+    let fixed = rules.pages.len()
+    // Nothing is asked of the bucket for an app without such pages.
+    let (total, rows) = if rules.data.row_pages.len() == 0 { (fixed, empty_part()) } else {
+        look(db, { mut s =>
+            s.find_again(rules, now)
+            let all = fixed + s.found.len()
+            let from = (std.num.max(part ?? 1, 1) - 1) * IN_ONE
+            let some: Vec<Found> = []
+            // The index needs no address, so none is copied for it.
+            if part is .Some(_) || all <= IN_ONE {
+                for i in std.num.max(from, fixed)..std.num.min(from + IN_ONE, all) { some.push(Found { path: s.found[i - fixed].path.clone(), changed: s.found[i - fixed].changed }) }
+            }
+            (all, some)
+        })?
+    }
+    let files = (total + IN_ONE - 1) / IN_ONE
+    if part is .Some(n) { if n > files { return refuse(404, "There is no such part.") } }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+    if part is .None && files > 1 {
+        out.push("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+        for i in 1..files + 1 { out.push("<sitemap><loc>${in_xml("${rules.site}/sitemap.xml?part=$i")}</loc></sitemap>") }
+        return xml("$out</sitemapindex>")
+    }
+    out.push("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    if (part ?? 1) == 1 { for p in rules.pages { out.push("<url><loc>${in_xml("${rules.site}$p")}</loc></url>") } }
+    for r in rows {
+        let when = if r.changed > 0 { "<lastmod>${std.time.format_rfc3339(std.time.Timestamp { ns: r.changed.to_i64() / 1000 * 1_000_000_000 })}</lastmod>" } else { "" }
+        out.push("<url><loc>${in_xml("${rules.site}${r.path}")}</loc>$when</url>")
+    }
+    xml("$out</urlset>")
+}
+
+priv fn empty_part() -> Vec<Found> { [] }
+
+priv fn xml(text: str) -> Reply { Reply { kind: "application/xml", body: std.bytes.of_str(text) } }
+
+priv fn in_xml(s: str) -> str {
+    let out = ""
+    vein.escape_into(mut out, s)
+    out
+}

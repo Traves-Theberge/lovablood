@@ -1,0 +1,67 @@
+namespace vein
+
+priv fn full(c: Check) -> Option<str> {
+    let class = c.rows("classes", "id", c.text("class"))
+    if class.len() == 0 { return .Some("There is no such class.") }
+    if c.rows("signups", "class", c.text("class")).len() >= (class[0].whole("places") ?? 0) { .Some("This class is full.") } else { .None }
+}
+
+priv fn shop() -> Data {
+    Data { accounts: .Open, tables: [Table { name: "classes", rule: .Site }, Table { name: "signups", rule: .Posts, check: .By(full), sees: ["classes"] }] }
+}
+
+priv fn yoga(taken: str) -> Check { Check.new("signups", "{\"class\":\"yoga\"}").having("classes", "[{\"id\":\"yoga\",\"places\":\"2\"}]").having("signups", taken) }
+
+const ONE: str = "{\"id\":\"a\",\"class\":\"yoga\"}"
+
+test "a check refuses with its reason and lets the rest through" {
+    let d = shop()
+    assert d.refuses(yoga("[]")) is .None
+    assert d.refuses(yoga("[$ONE,{\"id\":\"b\",\"class\":\"judo\"}]")) is .None
+    assert d.refuses(yoga("[$ONE,{\"id\":\"b\",\"class\":\"yoga\"}]")) == .Some("This class is full.")
+    assert d.refuses(Check.new("signups", "{}")) == .Some("There is no such class.")
+    // A table without a check.
+    assert d.refuses(Check.new("classes", "{}")) is .None
+}
+
+test "a row that is being changed doesn't count against itself" {
+    let taken = "[$ONE,{\"id\":\"b\",\"class\":\"yoga\"}]"
+    assert shop().refuses(yoga(taken).changing(ONE)) is .None
+    assert shop().refuses(yoga(taken).changing("{\"id\":\"c\",\"class\":\"judo\"}")) is .Some(_)
+}
+
+test "a row that others wrote can hold anything" {
+    let r = Check.new("x", "{\"n\":3,\"t\":\" 4.5 \",\"b\":true,\"o\":{\"a\":1},\"z\":null,\"i\":\"inf\"}").row.clone()
+    assert r.text("n") == "3" && r.text("b") == "true" && r.text("o") == "{\"a\":1}" && r.text("none") == ""
+    assert r.number("n") == .Some(3.0) && r.number("t") == .Some(4.5)
+    assert r.whole("n") == .Some(3) && r.whole("t") is .None && Check.new("x", "{\"n\":-1}").whole("n") is .None
+    for f in ["b", "o", "z", "i", "none"] { assert r.number(f) is .None }
+    assert Check.new("x", "not json").text("a") == ""
+}
+
+test "what the server and the check say to each other" {
+    let ask = CheckAsk { table: "signups", row: "{\"id\":\"n\",\"class\":\"yoga\"}", who: User {}, now: 7, tables: [CheckTable { name: "signups", rows: "[$ONE]" }, CheckTable { name: "classes", rows: "[{\"id\":\"yoga\",\"places\":1}]" }] }
+    assert shop().decided(std.json.encode(ask)) == "{\"ok\":false,\"why\":\"This class is full.\"}"
+    ask.old = ONE
+    assert shop().decided(std.json.encode(ask)) == "{\"ok\":true,\"why\":\"\"}"
+    // Anything that isn't a question about a table with a check gets no answer, which refuses the row.
+    ask.table = "classes"
+    assert shop().decided(std.json.encode(ask)) == "" && shop().decided("") == ""
+}
+
+test "a declaration keeps that there is a check, and an older one has none" {
+    let kept = std.json.decode<Data>(std.json.encode(shop()))?
+    assert kept.tables[0].check is .Nobody && kept.tables[1].check is .TheApp && kept.tables[1].sees.len() == 1
+    let old = std.json.decode<Table>("{\"name\":\"a\",\"rule\":\"Site\"}")?
+    assert old.check is .Nobody && old.sees.len() == 0
+}
+
+test "a check looks only at tables that are declared" {
+    let d = shop()
+    assert d.problem() == ""
+    d.tables[1].sees = ["clases"]
+    assert d.problem().contains("\"clases\"")
+    d.tables[1].sees = ["classes"]
+    d.tables[1].check = .Nobody
+    assert d.problem().contains("only a check uses")
+}

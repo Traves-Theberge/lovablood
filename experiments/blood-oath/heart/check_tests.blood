@@ -1,0 +1,152 @@
+/// What the server does around an app's own check. Shell scripts stand in for the check here: that a real one is
+/// asked, and that a crash ends only its own process, is what tests/checks.mjs tries on a built app.
+namespace heart
+
+priv fn judged_by(script: str) -> Judged needs { std.sys.Process } { judge(["sh", "-c", script.clone()], "a question") }
+
+test "anything but a clear yes refuses the row" {
+    provide { std.sys.Host } {
+        assert judged_by("cat >/dev/null; echo '{\"ok\":true}'") == .Fine
+        assert judged_by("cat >/dev/null; echo '{\"ok\":false,\"why\":\"Full.\"}'") == .Refused("Full.")
+        for bad in ["exit 0", "echo yes", "echo '{}'", "echo '{\"ok\":true}'; exit 1", "kill -9 $$$$", "sleep 5"] { assert judged_by(bad) is .Broken(_) }
+        assert judge([], "") is .Broken(_) && judge(["/no/such/program"], "") is .Broken(_)
+        // The app's owner reads where it crashed. The server's own environment stays with the server.
+        assert judged_by("echo 'blood trap: bounds_check at app/app.blood:3' >&2; exit 101") == .Broken("it crashed: bounds_check at app/app.blood:3")
+        assert judged_by("[ -z \"$$HOME\" ] && echo '{\"ok\":true}'") == .Fine
+    }
+}
+
+test "a reason is one short line of text" {
+    assert reason_of("Full.") == "Full."
+    assert reason_of(" a\nb\u{7} ") == "a b"
+    assert reason_of("\n") == "This can't be saved."
+    let long = reason_of("été ".repeat(500))
+    assert long.len() <= REASON && long.ends_with("été...")
+    assert reason_of("é".repeat(500)).len() <= REASON
+}
+
+priv fn checked(script: str) -> Rules {
+    Rules { check: ["sh", "-c", script.clone()], data: vein.Data { accounts: .Open, tables: [vein.Table { name: "wall", rule: .Wall, check: .TheApp, sees: ["other"] }, vein.Table { name: "notes", rule: .Private, check: .TheApp }, vein.Table { name: "other", rule: .Wall }] } }
+}
+
+test "the check comes last, and what it refuses isn't saved" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let mark = "$dir/ran"
+        std.sys.Fs.make_dir_all(dir)?
+        let no = checked("cat >/dev/null; echo x >> $mark; echo '{\"ok\":false,\"why\":\"No.\"}'")
+        let yes = checked("cat >/dev/null; echo '{\"ok\":true}'")
+        let (visitor, ann) = (Browser {}, Browser {})
+        // The rule refuses first, and the check isn't even asked.
+        assert visitor.ask_of(db, no, "insert", insert("notes")).status == 401
+        assert !std.sys.Fs.exists(mark)?
+        let r = visitor.ask_of(db, no, "insert", insert("wall"))
+        assert r.status == 409 && said(r) == "No." && r.kind.starts_with("text/plain")
+        assert std.sys.Fs.exists(mark)?
+        assert look(db, { s => s.count("wall") })? == 0
+        // A table without one never starts a process.
+        assert visitor.ask_of(db, checked("exit 1"), "insert", insert("other")).status == 200
+        assert ann.ask_of(db, yes, "sign-up", person("ann@example.com")).status == 200
+        let id = id_in(ann.ask_of(db, yes, "insert", insert("notes")))
+        let change_it = "{\"table\":\"notes\",\"id\":\"$id\",\"row\":\"{\\\"text\\\":\\\"new\\\"}\"}"
+        assert ann.ask_of(db, no, "update", change_it).status == 409
+        assert look(db, { s => s.rows("notes")[0].body.clone() })? == "{\"text\":\"hello\"}"
+        assert ann.ask_of(db, yes, "update", change_it).status == 200
+        // Someone else's row is refused as before, and a row can always be deleted by who may.
+        assert visitor.ask_of(db, yes, "update", change_it).status == 404
+        assert ann.ask_of(db, no, "delete", "{\"table\":\"notes\",\"id\":\"$id\"}").status == 200
+        assert visitor.ask_of(db, yes, "insert", "{\"table\":\"wall\",\"row\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}").status == 400
+        // What the owner adds goes past it.
+        assert manage(db, no, "{\"op\":\"insert\",\"table\":\"wall\",\"row\":\"{}\"}").status == 200
+        assert std.sync.Shared.with_mutex(db, { mut s => s.checking }) == 0
+        }
+    }
+}
+
+test "a check that ran while the data changed is asked again" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        // Another server takes the only place while this one's check says that it is free.
+        let other = Entry { by: "other", changes: [Change { table: "wall", row: Row { id: "first", owner: "", at: 1, body: "{}" } }] }
+        std.sys.Fs.make_dir_all("$dir/log")?
+        std.sys.Fs.write("$dir/ready", std.bytes.of_str(std.json.encode(other)))?
+        let rules = checked("ask=$$(cat); [ -e $dir/ready ] && mv $dir/ready $dir/${numbered("log/", 1)}; case \"$$ask\" in *'\"id\":\"first\"'*) echo '{\"ok\":false,\"why\":\"Taken.\"}';; *) echo '{\"ok\":true}';; esac")
+        let r = answer(db, rules, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, [])
+        assert r.status == 409 && said(r) == "Taken."
+        assert look(db, { s => s.count("wall") })? == 1
+        }
+    }
+}
+
+test "a no counts only for the latest data" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let (here, there) = (new_store(), new_store())
+        defer std.sync.Shared.release_mutex(move here)
+        defer std.sync.Shared.release_mutex(move there)
+        let rules = checked("case \"$$(cat)\" in *'\"id\":\"first\"'*) echo '{\"ok\":false,\"why\":\"Taken.\"}';; *) echo '{\"ok\":true}';; esac")
+        let row = Row { id: "first", owner: "", at: 1, body: "{}" }
+        let _ = change(here, { _s => Plan { changes: [Change { table: "wall", row: row.clone() }], reply: answer_json("{}") } })?
+        // Another server frees the place, which this one hasn't read yet.
+        assert manage(there, rules, "{\"op\":\"delete\",\"table\":\"wall\",\"id\":\"first\"}").status == 200
+        assert answer(here, rules, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, []).status == 200
+        }
+    }
+}
+
+test "the owner sees when a check went wrong, and one person can't keep the server busy with it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let bad = checked("exit 1")
+        assert !said(manage(db, bad, "{\"op\":\"overview\"}")).contains("crashed")
+        for _i in 0..5u64 {
+            let r = answer(db, bad, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, [])
+            assert r.status == 500 && !said(r).contains("crashed")
+        }
+        assert answer(db, bad, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, []).status == 429
+        // Deleting doesn't ask the check, so it isn't held up: 401 is the rule's answer to a visitor.
+        assert manage(db, bad, "{\"op\":\"insert\",\"table\":\"wall\",\"id\":\"\",\"row\":\"{}\"}").status == 200
+        let id = look(db, { s => s.rows("wall")[0].id.clone() })?
+        assert answer(db, bad, Ask { op: "delete", text: "{\"table\":\"wall\",\"id\":\"$id\"}", from: "1.1.1.1" }, []).status == 401
+        assert answer(db, checked("echo '{\"ok\":true}'"), Ask { op: "insert", text: insert("wall"), from: "2.2.2.2" }, []).status == 200
+        // Written down once a minute at most.
+        assert look(db, { s => s.count(BROKEN) })? == 1
+        let o = std.json.decode<Overview>(said(manage(db, bad, "{\"op\":\"overview\"}")))?
+        assert o.tables[0].check && o.tables[0].broke is .Some(_) && o.tables[0].why.contains("crashed")
+        assert !o.tables[2].check && o.tables[2].broke is .None
+        }
+    }
+}
+
+test "a check that would see too much refuses, and says so to the owner" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let many: Vec<Change> = []
+        for i in 0..CHECK_ROWS { many.push(Change { table: "other", row: Row { id: "r$i", owner: "", at: 1, body: "{}" } }) }
+        let _ = change(db, { _s => Plan { changes: many.clone(), reply: answer_json("{}") } })?
+        let yes = checked("cat >/dev/null; echo '{\"ok\":true}'")
+        assert answer(db, yes, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, []).status == 200
+        // Now the two tables have one row too many together.
+        assert answer(db, yes, Ask { op: "insert", text: insert("wall"), from: "1.1.1.1" }, []).status == 500
+        assert said(manage(db, yes, "{\"op\":\"overview\"}")).contains("more than $CHECK_ROWS rows")
+        }
+    }
+}

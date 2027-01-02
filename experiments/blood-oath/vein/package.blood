@@ -1,0 +1,2 @@
+/// Lovablood's view layer: one `draw` and one `on`, as HTML on a server and as WebAssembly in a browser.
+Package { name: "vein", version: "0.1.0", caps: [] }

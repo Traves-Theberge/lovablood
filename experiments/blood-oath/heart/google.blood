@@ -1,0 +1,70 @@
+/// A Google Cloud Storage bucket, reached with the identity that Cloud Run gives the server, so
+/// there is no key to keep.
+namespace heart
+
+struct Token { text: str = "", until: u64 = 0 }
+
+
+
+pub layer GoogleBucket(name: str, api: str, meta: str): Bucket needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let held: std.sync.Shared<std.sync.Mutex<Token>> = std.sync.Shared.new_mutex<Token>(Token {})
+
+    fn put(file: str, bytes: Vec<u8>) -> Put {
+        let r = curl("POST", "$api/upload/storage/v1/b/$name/o?uploadType=media&ifGenerationMatch=0&name=${escaped(file)}", [token(held, meta), "content-type: application/octet-stream"], .Some(bytes.clone()), 30 + bytes.len() / 1_000_000)
+        if r.status == 200 { .Made } else if r.status == 412 { .Taken } else { .Lost }
+    }
+    fn get(file: str) -> Got {
+        // The whole state is one blob, and may be longer than the 64 MB of its rows: their quotes are escaped there.
+        let r = curl("GET", "$api/storage/v1/b/$name/o/${escaped(file)}?alt=media", [token(held, meta)], .None, 60, 200_000_000)
+        if r.status == 200 { .Found { bytes: r.body.clone() } } else if r.status == 404 { .Nothing } else { .Lost }
+    }
+    fn drop_file(file: str) { let _ = curl("DELETE", "$api/storage/v1/b/$name/o/${escaped(file)}", [token(held, meta)], .None, 30) }
+    fn last(prefix: str) -> Option<str> {
+        let best = ""
+        let page = ""
+        loop {
+            let r = curl("GET", "$api/storage/v1/b/$name/o?fields=items(name),nextPageToken&prefix=${escaped(prefix)}&pageToken=${escaped(page)}", [token(held, meta)], .None, 30)
+            if r.status != 200 { return .None }
+            let v = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(r.body)) catch { _ => return .None }
+            let items = v.get("items") ?? std.json.Value.Null
+            if items.is_array() {
+                for i in 0..items.len() {
+                    let one = text_at(items.at(i) ?? std.json.Value.Null, "name")
+                    if one > best { best = one }
+                }
+            }
+            page = text_at(v, "nextPageToken")
+            if page.len() == 0 { return .Some(best) }
+        }
+    }
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    let x = v.get(key) ?? return ""
+    x.as_str() ?? ""
+}
+
+/// `s` for a query or one step of a path: everything but letters, digits, `-`, `_` and `.` as `%XX`.
+priv fn escaped(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if std.text.is_ascii_alnum(b[i]) || b[i] == '-' || b[i] == '_' || b[i] == '.' { out.push_byte(b[i]) } else { out.push("%${std.enc.hex_str([b[i]])}") }
+    }
+    out
+}
+
+/// The header that proves who the server is. It is asked for again a minute before it ends.
+priv fn token(held: std.sync.Shared<std.sync.Mutex<Token>>, meta: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000_000
+    std.sync.Shared.with_mutex(held, { mut t =>
+        if t.until <= now {
+            let r = curl("GET", "$meta/computeMetadata/v1/instance/service-accounts/default/token", ["Metadata-Flavor: Google"], .None, 10)
+            let v = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(r.body)) ?? std.json.Value.Null
+            let lasts = (v.get("expires_in") ?? std.json.Value.Null).as_u64() ?? 0
+            t.text = text_at(v, "access_token")
+            t.until = if lasts > 60 { now + lasts - 60 } else { 0 }
+        }
+        "Authorization: Bearer ${t.text}"
+    })
+}

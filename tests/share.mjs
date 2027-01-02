@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cleanUp, freePort } from './suite.mjs'
@@ -85,4 +85,21 @@ try {
   assert.equal(p.versions[0].title, 'Opened from a file')
   await shot('opened')
   console.log('ok  a project went to someone else through a file, and only its source came along')
+
+  // The name comes back with its own letters and signs. A file without a usable one still opens.
+  const name = 'Caf\u00e9 DUEL: l\u2019\u00e9t\u00e9!'
+  assert.equal((await fetch(`${at}/api/p/duel/name`, { method: 'POST', headers: { 'x-lovablood': '1' }, body: name })).status, 200)
+  const opened = async body => (await api(`/api/p/${await (await open(body)).text()}`)).name
+  const named = Buffer.from(await (await fetch(`${at}/api/p/duel/export`)).arrayBuffer())
+  assert.equal(await opened(named), name + ' 2')
+  const without = say => {
+    const work = mkdtempSync(join(home, 'name-'))
+    execFileSync('tar', ['-xzf', '-', '-C', work], { input: named })
+    if (say) writeFileSync(join(work, 'duel/lovablood.json'), say)
+    else rmSync(join(work, 'duel/lovablood.json'))
+    return execFileSync('tar', ['-czf', '-', '-C', work, 'duel'])
+  }
+  assert.equal(await opened(without()), 'Duel')
+  assert.equal(await opened(without(JSON.stringify({ name: 'x'.repeat(81) }))), 'Duel 3')
+  console.log('ok  the name comes along, and files without one open as before')
 } catch (error) { await page.screenshot({ path: '/tmp/share-failed.png' }).catch(() => {}); throw error } finally { await cleanUp(home, [server], browser) }

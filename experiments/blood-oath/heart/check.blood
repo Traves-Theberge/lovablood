@@ -1,0 +1,205 @@
+/// The app's own check of a row, `check` in `vein.Table`. It is code that somebody wrote for this one app, and in
+/// Blood a crash ends the whole program. So it runs in a process of its own, with a limit on time and memory, and
+/// anything but a clear yes refuses the row.
+namespace heart
+
+/// How long a check may take, and how much memory it may use, in kilobytes.
+const CHECK_MS: u64 = 1000
+const CHECK_KB: u64 = 131_072
+/// How many rows a check may see, over all its tables, and how much text they may hold.
+pub const CHECK_ROWS: u64 = 10_000
+pub const CHECK_BYTES: u64 = 4_000_000
+/// The longest question: the rows it may see twice over, for what JSON adds, and the row before and after.
+pub const CHECK_ASK: u64 = 10_000_000
+/// How many of a server's checks run at once, and how long one waits for its turn.
+const CHECKS_AT_ONCE: u64 = 2
+const TURN_MS: u64 = 10_000
+/// The longest reason that a person gets to read, in bytes.
+const REASON: u64 = 300
+/// Checks that went wrong, for the person who runs the app: this many, and one a minute for the same table and reason.
+const BROKEN: str = "_checks"
+const BROKEN_KEPT: u64 = 20
+
+/// How the program at `program`, an app's own server, is started for one check. The shell sets the limits that the system knows.
+pub fn check_command(program: str) -> Vec<str> {
+    ["sh", "-c", "ulimit -c 0; ulimit -t 2; ulimit -d $CHECK_KB; exec \"$$0\" --check", program.clone()]
+}
+
+/// What came of a check. `Broken` has the reason in words for the app's owner.
+@derive(Eq, Show)
+pub enum Judged { Fine, Refused(str), Broken(str) }
+
+/// A reason as it reaches a person: one line of plain text, cut at a word's end where there is one.
+pub fn reason_of(why: str) -> str {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(why)
+    for i in 0..b.len() { line.push_byte(if b[i] < 32 || b[i] == 127 { ' ' } else { b[i] }) }
+    let out = (line.to_str() ?? "").trim()
+    if out.len() == 0 { return "This can't be saved." }
+    if out.len() <= REASON { return out }
+    let cut = out[0..out.floor_char_boundary(REASON - 3)].clone()
+    "${cut[0..cut.rfind(" ") ?? cut.len()]}..."
+}
+
+/// Asks the check in a process of its own. It gets the question on its standard input, and nothing of this
+/// program's environment, where the app's secrets are.
+pub fn judge(command: Vec<str>, ask: str) -> Judged needs { std.sys.Process } {
+    if command.len() == 0 { return .Broken("it can't run here") }
+    try {
+        let cmd = std.sys.argv_command(command)
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        std.sys.timeout(mut cmd, CHECK_MS * 1_000_000)
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // One that ends early stops reading. How it ended, which `close` tells, says more.
+        let _ = try { c.write_all(ask)?; true } catch { std.sys.IoError { .. } => false }
+        let o = std.sys.IoChild.close(move c)?
+        if !(o.status == std.sys.Exit.Code { code: 0 }) { return .Broken(crash_in(o.stderr)) }
+        let v = std.json.decode<vein.Verdict>(o.stdout.trim()) catch { _ => return .Broken("it gave no answer") }
+        if v.ok { .Fine } else { .Refused(reason_of(v.why)) }
+    } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .Broken("it took longer than a second") } else { .Broken("it could not start") } }
+}
+
+/// What Blood says about a crash: what it was and where in the app's code. It has none of the row's text, and it
+/// says nothing when the system ended the process. A built app has no other way to write there.
+priv fn crash_in(err: str) -> str {
+    for line in err.lines() {
+        let what = line.strip_prefix("blood trap: ") ?? continue
+        return "it crashed: ${what[0..what.floor_char_boundary(std.num.min(what.len(), 200))]}"
+    }
+    "it crashed or used too much memory"
+}
+
+priv fn table_of(d: vein.Data, name: str) -> Option<vein.Table> {
+    for t in d.tables { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// Whether a row has a field twice. Readers of JSON don't agree on which of the two counts.
+priv fn twice(body: str) -> bool {
+    let std.json.Value.Object { keys, .. } = std.json.decode<std.json.Value>(body) ?? std.json.Value.Null else { return false }
+    let seen = Map<str, bool>.new()
+    for i in 0..keys.len() { if seen.get_cloned(keys[i]) is .Some(_) { return true }; seen.insert(keys[i].clone(), true) }
+    false
+}
+
+/// The question about one change, or `.None` when there are more rows than a check may see.
+priv fn question(s: State, t: vein.Table, who: vein.User, row: Row) -> Option<str> {
+    let (rows, bytes) = (0u64, 0u64)
+    let tables: Vec<vein.CheckTable> = []
+    let names: Vec<str> = [t.name.clone()]
+    for n in t.sees { if !names.contains(n) { names.push(n.clone()) } }
+    for n in names {
+        let out = "["
+        for shelf in s.shelves {
+            if shelf.name != n { continue }
+            rows += shelf.rows.len()
+            if rows > CHECK_ROWS { return .None }
+            for r in shelf.rows {
+                bytes += size_of(r)
+                if bytes > CHECK_BYTES { return .None }
+                if out.len() > 1 { out.push(",") }
+                out.push(shown(r))
+            }
+        }
+        out.push("]")
+        tables.push(vein.CheckTable { name: n.clone(), rows: move out })
+    }
+    let old = if s.row(t.name, row.id) is .Some(r) { shown(r) } else { "null" }
+    .Some(std.json.encode(vein.CheckAsk { table: t.name.clone(), row: shown(row), old, who: who.clone(), now: row.changed, tables }))
+}
+
+/// Waits until fewer than [[CHECKS_AT_ONCE]] checks run. Each needs memory, and the server has little.
+priv fn take_turn(db: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + (TURN_MS * 1_000_000)
+    loop {
+        if std.sync.Shared.with_mutex(db, { mut s => if s.checking < CHECKS_AT_ONCE { s.checking += 1; true } else { false } }) { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn end_turn(db: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.with_mutex(db, { mut s => s.checking -= 1 }) }
+
+/// Like [[change]], for one new or changed row of `table`, and with the table's own check in between when it has one.
+///
+/// The check is asked about the same state that `decide` saw, while nobody has to wait for it. The change is saved
+/// only if that state is still the latest. Otherwise both decide again. So of two people who want the last
+/// place, the second is asked about the data with the first one in it.
+priv fn change_checked(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, from: str, table: str, decide: |mut State| -> Plan from { decide }) -> Reply
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Down }
+{
+    let t = table_of(rules.data, table) ?? return change(db, decide)?
+    if t.check is .Nobody { return change(db, decide)? }
+    let key = "broken check ${if who.id.len() > 0 { who.id.clone() } else { from.clone() }}"
+    if tried(db, key, 60) >= 5 { return refuse(429, "This couldn't be checked several times. Wait a minute.") }
+    if !take_turn(db) { return refuse(503, "A lot is going on right now. Nothing was changed. Try again.") }
+    defer end_turn(db)
+    for _i in 0..50u64 {
+        refresh(db)?
+        let (seen, plan, ask) = std.sync.Shared.with_mutex(db, { mut s =>
+            let plan = decide(mut s)
+            let ask = if plan.changes.len() == 0 { Option<str>.None } else { question(s, t, who, plan.changes[0].row) }
+            (s.seq, plan, ask)
+        })
+        if plan.changes.len() == 0 { return plan.reply.clone() }
+        if twice(plan.changes[0].row.body) { return refuse(400, "A row can't have the same field twice.") }
+        let judged = if ask is .Some(text) { judge(rules.check, text) } else { Judged.Broken("its tables have more than $CHECK_ROWS rows or ${CHECK_BYTES / 1_000_000} MB, which is the most that a check can look at") }
+        match judged {
+            .Fine => ()
+            .Refused(why) => {
+                // What this server knows can be some seconds old, and somebody may just have given up their place.
+                if is_latest(db, seen)? { return refuse(409, why) }
+                continue
+            }
+            .Broken(why) => {
+                let _ = allow(db, key, 100, 60)
+                note_broken(db, table, why)?
+                return refuse(500, "This can't be saved right now, because the app couldn't check it. Nothing was changed.")
+            }
+        }
+        if commit(db, seen, plan.changes, plan.fits)? is .Some(full) { return if full { refuse(507, "This app's storage is full.") } else { plan.reply.clone() } }
+    }
+    fail Down {}
+}
+
+/// Whether the data is still at change `seen`, also as another copy of the server left it.
+priv fn is_latest(db: std.sync.Shared<std.sync.Mutex<State>>, seen: u64) -> bool needs { Bucket, std.sys.Clock } fails { Down } {
+    std.sync.Shared.with_mutex(db, { mut s => s.catch_up()?; s.seq == seen })
+}
+
+/// How often [[allow]] counted `key` in the last `seconds`.
+priv fn tried(db: std.sync.Shared<std.sync.Mutex<State>>, key: str, seconds: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000_000
+    std.sync.Shared.with_mutex(db, { mut s =>
+        let n: u64 = 0
+        for t in s.tries { if t.key == key && t.at + seconds > now { n += 1 } }
+        n
+    })
+}
+
+@derive(std.Json)
+struct Broke { table: str = "", why: str = "" }
+
+/// Writes down that a check went wrong, for [[broken_check]].
+priv fn note_broken(db: std.sync.Shared<std.sync.Mutex<State>>, table: str, why: str) needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let now = now_ms()
+    let body = std.json.encode(Broke { table: table.clone(), why: why.clone() })
+    let row = Row { id: random_hex(12)?, owner: "", at: now, body: body.clone() }
+    let _ = change(db, { s =>
+        let old = s.rows(BROKEN)
+        if old.any({ r => r.body == body && r.at + 60_000 > now }) { return Plan { reply: answer_json("{}") } }
+        let out: Vec<Change> = [Change { table: BROKEN, row: row.clone() }]
+        for i in 0..old.len() { if i + BROKEN_KEPT <= old.len() { out.push(Change { table: BROKEN, gone: true, row: old[i].clone() }) } }
+        Plan { changes: move out, reply: answer_json("{}") }
+    })?
+}
+
+/// When the check of `table` last went wrong and why.
+pub fn State.broken_check(s: State, table: str) -> Option<(u64, str)> {
+    let out: Option<(u64, str)> = .None
+    for r in s.rows(BROKEN) {
+        let b = std.json.decode<Broke>(r.body) ?? Broke {}
+        if b.table == table { out = .Some((r.at, b.why.clone())) }
+    }
+    out
+}

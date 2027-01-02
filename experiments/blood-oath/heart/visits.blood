@@ -1,0 +1,196 @@
+/// How many people came, counted by the app itself. No cookie is set and no address is kept: a
+/// visitor leaves one small mark in a sketch that can only be counted, and each day begins a new one.
+namespace heart
+
+/// One day. `sketch` is a HyperLogLog: 1024 letters, from which the number of different visitors
+/// follows to within about three percent, and nothing else.
+@derive(std.Json)
+pub struct Day { pub day: str = "", pub views: u64 = 0, pub sketch: str = "", pub pages: Vec<Count> = [], pub sources: Vec<Count> = [] }
+
+@derive(std.Json, Eq, Show)
+pub struct Count { pub name: str, pub n: u64 }
+
+/// A day as Lovablood's Analytics screen reads it.
+@derive(std.Json)
+pub struct DayShown { pub day: str, pub views: u64, pub visitors: u64, pub pages: Vec<Count>, pub sources: Vec<Count> }
+
+@derive(std.Json)
+struct Visit { path: str = "/", source: str = "" }
+
+const VISITS: str = "_visits"
+const CELLS: u64 = 1024
+/// How long days are kept, and how many the Analytics screen gets.
+const DAYS: u64 = 30
+/// How many different pages, and sources, one day names. The rest are counted together.
+const NAMED: u64 = 60
+
+pub fn count_in(mut list: Vec<Count>, name: str, n: u64) {
+    for i in 0..list.len() { if list[i].name == name { list[i].n += n; return } }
+    if list.len() < NAMED { list.push(Count { name: name.clone(), n }) } else {
+        let rest = "(other)"
+        for i in 0..list.len() { if list[i].name == rest { list[i].n += n; return } }
+        list.push(Count { name: rest, n })
+    }
+}
+
+priv fn blank() -> str {
+    let s = ""
+    for _i in 0..CELLS { s.push("A") }
+    s
+}
+
+/// The mark of `who`: which cell, and how rare it is, as a letter.
+priv fn mark(who: str) -> (u64, u8) {
+    let h = std.crypto.sha256(std.bytes.of_str(who))
+    let cell = (h[0].to_u64() * 256 + h[1].to_u64()) % CELLS
+    let rare: u64 = 1
+    for i in 2..7u64 {
+        let b = h[i].to_u64()
+        let bit: u64 = 128
+        while bit > 0 { if (b / bit) % 2 == 1 { return (cell, (65 + rare).to_u8()) }; rare += 1; bit = bit / 2 }
+    }
+    (cell, (65 + rare).to_u8())
+}
+
+/// The larger letter of each cell: what a sketch of both groups of visitors would be.
+pub fn joined(a: str, b: str) -> str {
+    if a.len() != CELLS { return if b.len() == CELLS { b.clone() } else { blank() } }
+    if b.len() != CELLS { return a.clone() }
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let out = ""
+    for i in 0..CELLS { out.push_byte(if x[i] > y[i] { x[i] } else { y[i] }) }
+    out
+}
+
+pub fn marked(sketch: str, who: str) -> str {
+    let (cell, letter) = mark(who)
+    let old = if sketch.len() == CELLS { sketch.clone() } else { blank() }
+    let b = std.bytes.of_str(old)
+    let out = ""
+    for i in 0..CELLS { out.push_byte(if i == cell && letter > b[i] { letter } else { b[i] }) }
+    out
+}
+
+pub fn visitors(sketch: str) -> u64 {
+    if sketch.len() != CELLS { return 0 }
+    let b = std.bytes.of_str(sketch)
+    let sum: f64 = 0.0
+    let empty: u64 = 0
+    for i in 0..CELLS {
+        if b[i] <= 65 { empty += 1; sum += 1.0; continue }
+        let part: f64 = 1.0
+        for _k in 0..(b[i] - 65).to_u64() { part = part / 2.0 }
+        sum += part
+    }
+    let m = CELLS.to_f64()
+    let raw = 0.7213 / (1.0 + 1.079 / m) * m * m / sum
+    let n = if raw <= 2.5 * m && empty > 0 { m * std.f64.ln(m / empty.to_f64()) } else { raw }
+    std.f64.round(n).to_u64()
+}
+
+pub fn merged(a: Day, b: Day) -> Day {
+    let d = Day { day: b.day.clone(), views: a.views + b.views, sketch: joined(a.sketch, b.sketch), pages: a.pages.clone(), sources: a.sources.clone() }
+    for x in b.pages { count_in(mut d.pages, x.name, x.n) }
+    for x in b.sources { count_in(mut d.sources, x.name, x.n) }
+    d
+}
+
+pub fn is_bot(agent: str) -> bool {
+    let a = agent.lower()
+    if a.len() == 0 { return true }
+    for x in ["bot", "crawl", "spider", "headless", "preview", "curl/", "python", "monitor"] { if a.contains(x) { return true } }
+    false
+}
+
+/// A name that is safe to keep and show: short, without spaces or control characters.
+priv fn tidy(s: str, most: u64) -> str {
+    let cut = if s.len() > most { s[0..s.floor_char_boundary(most)].clone() } else { s.clone() }
+    let b = std.bytes.of_str(cut)
+    let out = ""
+    for i in 0..b.len() { if b[i] > 32 && b[i] != 127 { out.push_byte(b[i]) } }
+    out
+}
+
+pub fn day_name(ms: u64) -> str { std.time.format_date(std.time.civil_from_days((ms / 86_400_000).to_i64())) }
+
+/// Whether `from` sent fewer than sixty visits in the last minute. Kept apart from the limits on
+/// signing in, so that a busy day can't use those up.
+priv fn few(db: std.sync.Shared<std.sync.Mutex<State>>, from: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000_000
+    std.sync.Shared.with_mutex(db, { mut s =>
+        s.visit_tries.retain({ t => t.at + 60 > now })
+        let n: u64 = 0
+        for t in s.visit_tries { if t.key == from { n += 1 } }
+        if n >= 60 { return false }
+        if s.visit_tries.len() < 3000 { s.visit_tries.push(Try { key: from.clone(), at: now }) }
+        true
+    })
+}
+
+priv fn day_in(r: Row) -> Day { std.json.decode<Day>(r.body) ?? Day {} }
+
+/// Counts one visit. Counts are kept in memory first and written at most once a minute, so a busy
+/// app doesn't write for every visitor. When the server stops, the last minute can be lost.
+priv fn visit(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, a: Ask) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    if !rules.data.visits { return refuse(404, "This app doesn't count visits.") }
+    if is_bot(a.agent) || !few(db, a.from) { return answer_json("{}") }
+    let v = std.json.decode<Visit>(a.text) catch { _ => return refuse(400, "That request isn't valid.") }
+    let ms = now_ms()
+    let today = day_name(ms)
+    let one = Day { day: today.clone(), views: 1, sketch: marked("", "$today ${rules.salt} ${a.from} ${a.agent}") }
+    let path = tidy(vein.plain_path(v.path), 120)
+    count_in(mut one.pages, path, 1)
+    let source = tidy(v.source, 80)
+    if source.len() > 0 { count_in(mut one.sources, source, 1) }
+    // Taken out of memory in the same step, so that each visit is written once.
+    let due: Vec<Day> = std.sync.Shared.with_mutex(db, { mut s =>
+        let at = s.waiting.find_index({ x => x.day == today }) ?? s.waiting.len()
+        if at < s.waiting.len() { s.waiting[at] = merged(s.waiting[at], one) } else { s.waiting.push(one.clone()) }
+        if s.written_ms > 0 && ms < s.written_ms + 60_000 { return Vec<Day>.new() }
+        s.written_ms = ms
+        let out = s.waiting.clone()
+        s.waiting.clear()
+        out
+    })
+    if due.len() == 0 { return answer_json("{}") }
+    change(db, { s => Plan { changes: day_changes(s, due, ms), reply: answer_json("{}") } }) catch {
+        Down { .. } => {
+            std.sync.Shared.with_mutex(db, { mut s => for d in due { s.waiting.push(d.clone()) } })
+            fail Down {}
+        }
+    }
+}
+
+priv fn day_changes(s: State, due: Vec<Day>, ms: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for d in due {
+        let whole = if s.row(VISITS, d.day) is .Some(r) { merged(day_in(r), d) } else { d.clone() }
+        out.push(Change { table: VISITS, row: Row { id: d.day.clone(), owner: "", at: ms, body: std.json.encode(whole) } })
+    }
+    let oldest = day_name(ms - DAYS * 86_400_000)
+    for r in s.rows(VISITS) { if r.id < oldest { out.push(Change { table: VISITS, gone: true, row: r.clone() }) } }
+    out
+}
+
+/// The days as JSON, oldest first, with what is not written yet.
+priv fn visits(db: std.sync.Shared<std.sync.Mutex<State>>) -> Reply needs { Bucket, std.sys.Clock } fails { Down } {
+    look(db, { s =>
+        let days: Vec<Day> = []
+        for r in s.rows(VISITS) { days.push(day_in(r)) }
+        for w in s.waiting {
+            let at = days.find_index({ x => x.day == w.day }) ?? days.len()
+            if at < days.len() { days[at] = merged(days[at], w) } else { days.push(w.clone()) }
+        }
+        let out: Vec<DayShown> = []
+        let now = now_ms()
+        // Days without visits are there too, so that the screen shows them as such.
+        for back in 0..DAYS {
+            let name = day_name(now - (DAYS - 1 - back) * 86_400_000)
+            let d = Day { day: name.clone() }
+            for x in days { if x.day == name { d = x.clone() } }
+            out.push(DayShown { day: d.day.clone(), views: d.views, visitors: visitors(d.sketch), pages: d.pages.clone(), sources: d.sources.clone() })
+        }
+        answer_json(std.json.encode(out))
+    })?
+}

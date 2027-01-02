@@ -35,20 +35,20 @@ Until this is released, the installer and `lob update` take the newest code.
 - Several pages, accounts, tables with rules for who sees what, uploads, secrets, and emails through Resend.
 - Payments and subscriptions through Stripe, refunds, and tables only for people who paid. Stripe can tell the app at once about a refund or an ended subscription.
 - Windows and menus that take the keyboard's focus, close with Escape and give it back.
-- Buttons, fields and forms that are switched off until they are ready, or while something is being saved. Enter now sends a form with more than one field.
+- Buttons, fields and forms that are switched off until they are ready, or while something is being saved. Enter now sends a form with more than one field. A key that is held down sends it once at most.
 - A press on a button counts also when the page hasn't fully loaded yet.
 - Rules of its own for a new row, such as "this class is full", checked on the server where nobody can go around them.
 - Files that everyone can open, or only the people who may read their row.
 - The visitor's date, random choices, an icon for a phone's home screen, and a page in the sitemap for each row.
 - Lists that show by themselves what other people change, some seconds later.
 - Jobs: a daily summary by email, reminders, and deleting old rows.
-- Screens for its data, people, files, visits, search engines and security. Tables go out as CSV and come in from one. A row changed by hand keeps its kinds: a text where the column holds numbers is refused, because the app could then read none of its rows.
+- Screens for its data, people, files, visits, search engines and security. Tables go out as CSV and come in from one. A row changed by hand keeps its kinds: a text where the column holds numbers is refused, because the app could then read none of its rows. A text has a field of several lines there and keeps its line breaks. Shift+Enter starts a new line, and on a phone Enter does. There the box for a request also takes several lines, and the arrow sends it. Deleting the only row on the last page of a table shows the page before it, not "Loading..." for good.
 - A backup of an app's data in one file, which can be put back or opened in the preview.
 
 **Keep it, move it, publish it**
 
 - Every version is kept. Go back to any of them.
-- Export a project, share it as a file, open one from a git address, or send it to a private GitHub repository. It builds without Lovablood, and once built, `blood run server` or the Run button of an editor starts it.
+- Export a project, share it as a file, open one from a git address, or send it to a private GitHub repository. Opened from its file, it keeps its name, with its accents, capitals and signs. It builds without Lovablood, and once built, `blood run server` or the Run button of an editor starts it.
 - Publish to your own Google Cloud. A new app is only for you until you choose "Anyone with the address". Connect a domain, take the app offline, and delete what publishing left. This has not been tried on the real Google Cloud yet.
 - Duplicate or delete a project, and bring an older one up to date.
 - A project takes about 40 MB of disk for the compiler's cache, where it once took 300, and one that rests for a month frees it.

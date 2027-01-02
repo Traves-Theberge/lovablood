@@ -195,7 +195,12 @@ pub fn open_shared(b: [u8]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
         if writable(path) { root = line[0..cut].clone() }
         parts.push((path, line.clone()))
     }
-    open_parts(parts, "tar -xzOf \"$$0\" -- \"$$1\"", from, root.replace("-", " "), "Opened from a file", "That isn't a Lovablood project. Use the file that Share or Download made.")?
+    let id = open_parts(parts, "tar -xzOf \"$$0\" -- \"$$1\"", from.clone(), root.replace("-", " "), "Opened from a file", "That isn't a Lovablood project. Use the file that Share or Download made.")?
+    // A file made before the name came along has none, and the project is named after its folder.
+    let kept = run(["sh", "-c", "tar -xzOf \"$$0\" -- \"$$1\" | head -c 1000", from.clone(), "$root/lovablood.json"], "", 20).out
+    let info = std.json.decode<Info>(kept) catch { std.json.Bad { .. } => return id }
+    name_as_before(dir_of(id), id, info.name)
+    id
 }
 
 /// Makes a project from someone else's, wherever it came from. Only the app's own source is taken, by

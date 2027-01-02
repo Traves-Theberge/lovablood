@@ -103,6 +103,34 @@ test "the form refuses what is typed in it, keeps it there, and sends it once it
     assert row_json(m.vault.form.clone() ?? Row { id: "", cells: [] })? == "{\"qty\":3,\"price\":13.5}"
 }
 
+test "a text in a row is edited in a field of several lines, so it keeps its lines" {
+    let m = Model { section: "database", pane: .More }
+    m.at.id = "x"
+    m.vault.loaded = true
+    m.vault.table = "items"
+    m.vault.overview = Overview { tables: [TableInfo { name: "items", rule: "Site", rows: 2 }] }
+    m.vault.rows = read_rows("[{\"id\":\"a\",\"note\":\"one\\ntwo\",\"qty\":4},{\"id\":\"b\",\"qty\":5}]")
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Data(.Edit("a")), mut c)
+    let form = vein.View.new<Msg>()
+    draw(m, mut form)
+    // The number keeps its field of one line.
+    assert form.out.contains("<textarea data-key=\"f-note\"") && form.out.contains(">\none\ntwo</textarea>") && form.out.contains("<input data-key=\"f-qty\"")
+    // A row without the text, and a new row, take one with several lines too.
+    for id in ["b", ""] {
+        on(mut m, .Data(.Edit(id.clone())), mut c)
+        let empty = vein.View.new<Msg>()
+        draw(m, mut empty)
+        assert empty.out.contains("<textarea data-key=\"f-note\"") && empty.out.contains("<input data-key=\"f-qty\"")
+    }
+    // A text among numbers is a text all the same.
+    m.vault.rows = read_rows("[{\"id\":\"a\",\"qty\":\"one\\ntwo\"},{\"id\":\"b\",\"qty\":5}]")
+    on(mut m, .Data(.Edit("a")), mut c)
+    let mixed = vein.View.new<Msg>()
+    draw(m, mut mixed)
+    assert mixed.out.contains("<textarea data-key=\"f-qty\"")
+}
+
 test "the Jobs screen tries a job in the preview only, and says when it runs in the published app" {
     let m = Model { section: "jobs", pane: .More }
     m.at.id = "x"
@@ -208,6 +236,79 @@ test "the Database screen says that the owner goes past an app's own check, and 
     let with = vein.View.new<Msg>()
     draw(m, mut with)
     assert with.out.contains("aren&#39;t checked") && with.out.contains("2 minutes ago the check itself went wrong") && with.out.contains("&lt;b&gt;")
+}
+
+// The Database screen, on the page of posts that starts after `skip` rows.
+priv fn on_posts_page(skip: u64) -> Model {
+    let m = Model { section: "database", pane: .More }
+    m.at.id = "x"
+    m.vault.loaded = true
+    m.vault.table = "posts"
+    m.vault.skip = skip
+    m.vault.overview = Overview { tables: [TableInfo { name: "posts", rule: "Site", rows: skip + 1 }] }
+    m
+}
+
+priv fn posts_counted(rows: u64) -> str { std.json.encode(Overview { tables: [TableInfo { name: "posts", rule: "Site", rows }] }) }
+
+priv fn database_answer(mut m: Model, what: str, body: str, mut c: vein.Cmds<Msg>) {
+    c.reply = vein.Reply { status: 200, body: body.clone() }
+    on(mut m, .Data(.Loaded(what.clone(), m.asking())), mut c)
+}
+
+priv fn database_page(m: Model) -> str {
+    let v = vein.View.new<Msg>()
+    draw(m, mut v)
+    v.out.clone()
+}
+
+test "deleting the only row of the last page shows the page before it" {
+    let m = on_posts_page(100)
+    let c = vein.Cmds.new<Msg>()
+    c.reply = vein.Reply { status: 200, body: "" }
+    on(mut m, .Data(.Changed(false, m.asking())), mut c)
+    database_answer(mut m, "overview", posts_counted(100), mut c)
+    // Nothing is left from row 101 on, so the count and the page before are asked for.
+    database_answer(mut m, "rows:posts", "[]", mut c)
+    let asked = sent(c)
+    assert m.vault.skip == 0 && asked.len() == 4 && asked[2].c.contains("\"op\":\"overview\"") && asked[3].c.contains("\"op\":\"rows\"") && asked[3].c.contains("\"skip\":0")
+    database_answer(mut m, "overview", posts_counted(100), mut c)
+    database_answer(mut m, "rows:posts", "[{\"id\":\"a\",\"text\":\"Hi\"}]", mut c)
+    let page = database_page(m)
+    assert page.contains(">Hi<") && !page.contains("Loading...")
+}
+
+test "a table that others emptied says that it has no rows" {
+    let m = on_posts_page(100)
+    let c = vein.Cmds.new<Msg>()
+    database_answer(mut m, "rows:posts", "[]", mut c)
+    database_answer(mut m, "overview", posts_counted(0), mut c)
+    database_answer(mut m, "rows:posts", "[]", mut c)
+    let page = database_page(m)
+    assert sent(c).len() == 2 && page.contains("No rows yet") && !page.contains("Loading...")
+}
+
+test "an emptied page goes back one page, with the new count" {
+    let m = on_posts_page(200)
+    let c = vein.Cmds.new<Msg>()
+    database_answer(mut m, "rows:posts", "[]", mut c)
+    database_answer(mut m, "overview", posts_counted(101), mut c)
+    database_answer(mut m, "rows:posts", "[{\"id\":\"a\",\"text\":\"Hi\"}]", mut c)
+    let asked = sent(c)
+    assert m.vault.skip == 100 && asked.len() == 2 && asked[1].c.contains("\"skip\":100")
+    assert database_page(m).contains("101 to 101 of 101")
+}
+
+test "a page with rows stays, and an empty table isn't asked about again" {
+    let m = on_posts_page(100)
+    let c = vein.Cmds.new<Msg>()
+    database_answer(mut m, "rows:posts", "[{\"id\":\"a\",\"text\":\"Hi\"}]", mut c)
+    assert m.vault.skip == 100 && sent(c).len() == 0
+    let none = on_posts_page(0)
+    let quiet = vein.Cmds.new<Msg>()
+    database_answer(mut none, "overview", posts_counted(0), mut quiet)
+    database_answer(mut none, "rows:posts", "[]", mut quiet)
+    assert sent(quiet).len() == 0 && database_page(none).contains("No rows yet")
 }
 
 test "a file with a mistake can't go in, and the published app takes a second press" {

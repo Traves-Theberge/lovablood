@@ -1,0 +1,180 @@
+/// The running half of Vein: commands that `on` asks for, and the session a host drives.
+namespace vein
+
+/// What came back for a command. `status` is an HTTP status, or 0 when there was no answer.
+pub struct Reply { pub status: u64 = 0, pub body: str = "" }
+
+/// Whether it worked: a status from 200 to 299.
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+/// One file on its way to the server. It arrives once with status 0 and no body when it starts, and
+/// once more with the server's answer.
+@derive(std.Json)
+pub struct Upload { pub id: u64, pub name: str, pub status: u64 = 0, pub body: str = "", pub done: bool = false }
+
+/// Whether the microphone is on, and what was just said, if anything.
+@derive(std.Json)
+pub struct Speech { pub on: bool = false, pub text: str = "", pub problem: str = "" }
+
+/// A moment on the clock of the visitor's own device, in the time zone it is set to. `date` is written
+/// as a field of kind `date` gives it, `2026-12-27`. `month` is 1 to 12, `hour` 0 to 23, and `weekday`
+/// a word such as `monday`. `ms` counts milliseconds since 1970, like a row's `at`. `zone` is the time
+/// zone's name, such as `Europe/Oslo`.
+@derive(std.Json, Eq)
+pub struct Moment {
+    pub date: str = ""
+    pub year: u64 = 0
+    pub month: u64 = 0
+    pub day: u64 = 0
+    pub weekday: str = ""
+    pub hour: u64 = 0
+    pub minute: u64 = 0
+    pub ms: u64 = 0
+    pub zone: str = ""
+}
+
+/// Work that `on` asks the host to do, and the answer to the command that caused this message.
+pub struct Cmds<Msg> {
+    pub reply: Reply
+    pub wire: Vec<Wire>
+    /// The message each command sends when it is done; each is used once.
+    pub pending: Vec<Option<Msg>>
+    /// The app's pages, and the message that says which one is open. Empty for an app with one page.
+    pub routes: Vec<(str, str)>
+    pub moved: Vec<Msg>
+    /// The tables that the app watches, and the message that says that one changed.
+    pub watched: Vec<(str, Msg)>
+}
+
+/// One command as the host reads it, in JSON.
+@derive(std.Json)
+pub struct Wire { pub op: str, pub id: u64, pub a: str, pub b: str, pub c: str }
+
+pub fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { reply: Reply {}, wire: [], pending: [], routes: [], moved: [], watched: [] } }
+
+/// Hands one command to the host. Apps use the commands below instead.
+pub fn Cmds.queue<Msg>(mut c: Cmds<Msg>, op: str, a: str, b: str, body: str, move then: Option<Msg>) {
+    let id = c.pending.len()
+    c.pending.push(move then)
+    c.wire.push(Wire { op: op.clone(), id, a: a.clone(), b: b.clone(), c: body.clone() })
+}
+
+/// Sends an HTTP request to a public API that allows requests from other sites, or to the app's own server. `then` arrives with the answer in `cmds.reply`.
+pub fn Cmds.fetch<Msg>(mut c: Cmds<Msg>, method: str, url: str, body: str, move then: Msg) {
+    c.queue("fetch", method, url, body, .Some(move then))
+}
+
+/// Sends `msg` after `ms` milliseconds.
+pub fn Cmds.after<Msg>(mut c: Cmds<Msg>, ms: u64, move msg: Msg) { c.queue("after", "$ms", "", "", .Some(move msg)) }
+
+/// Saves `value` under `name` in this browser only. A preview keeps it until a reload. What more than
+/// one browser needs belongs in a table: see `insert`.
+pub fn Cmds.save<Msg>(mut c: Cmds<Msg>, name: str, value: str) { c.queue("save", name, value, "", .None) }
+
+/// Reads what `save` stored under `name`. `then` arrives with it in `cmds.reply.body`, which is
+/// empty when nothing was saved yet.
+pub fn Cmds.load<Msg>(mut c: Cmds<Msg>, name: str, move then: Msg) { c.queue("load", name, "", "", .Some(move then)) }
+
+/// Asks in which time zone this browser is. `then` arrives with a name such as `America/New_York` in
+/// `cmds.reply.body`.
+pub fn Cmds.zone<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("zone", "", "", "", .Some(move then)) }
+
+/// Asks what time it is where the visitor is. `then` arrives with a `vein.Moment` as JSON in
+/// `cmds.reply.body`. It is the time of that answer and doesn't move on: ask again when it matters.
+pub fn Cmds.now<Msg>(mut c: Cmds<Msg>, move then: Msg) { c.queue("now", "", "", "", .Some(move then)) }
+
+/// Asks for a random whole number from `low` to `high`, both included and each equally likely, from the
+/// browser's secure source. `then` arrives with it as text in `cmds.reply.body`.
+pub fn Cmds.random<Msg>(mut c: Cmds<Msg>, low: u64, high: u64, move then: Msg) {
+    c.queue("random", "${std.num.min(low, high)}", "${std.num.max(low, high)}", "", .Some(move then))
+}
+
+/// Posts `text` to the frame drawn with `key`.
+pub fn Cmds.post<Msg>(mut c: Cmds<Msg>, key: str, text: str) { c.queue("post", key, text, "", .None) }
+
+/// Opens `url`: a download, or another page.
+pub fn Cmds.open<Msg>(mut c: Cmds<Msg>, url: str) { c.queue("open", url, "", "", .None) }
+
+/// Gives the app several pages, each with an address: `[("/", "Home"), ("/recipes/*", "Recipe")]`.
+/// Call it once, in `start`. `moved` arrives at once and whenever the page changes, with the address
+/// in `cmds.reply.body`. The status is 404 when no page has that address.
+pub fn Cmds.pages<Msg>(mut c: Cmds<Msg>, list: Vec<(str, str)>, move moved: Msg) {
+    c.routes = list.clone()
+    c.moved.clear()
+    c.moved.push(move moved)
+    let named: Vec<Page> = []
+    for p in list { named.push(Page { path: p.0.clone(), name: p.1.clone() }) }
+    c.queue("pages", std.json.encode(named), "", "", .None)
+}
+
+/// One page, as the host and Lovablood's page menu read it.
+@derive(std.Json)
+pub struct Page { pub path: str, pub name: str }
+
+/// Opens another of the app's pages. A `v.link` to its address does the same.
+pub fn Cmds.go<Msg>(mut c: Cmds<Msg>, path: str) { c.queue("go", path, "", "", .None) }
+
+/// Which of `list` has this address. A page that ends in `/*` has every address below it.
+pub fn page_at(list: Vec<(str, str)>, path: str) -> Option<str> {
+    for p in list { if p.0 == path { return .Some(p.1.clone()) } }
+    for p in list {
+        if p.0.ends_with("/*") {
+            let start = p.0[0..p.0.len() - 1]
+            if path.starts_with(start) && path.len() > start.len() { return .Some(p.1.clone()) }
+        }
+    }
+    .None
+}
+
+/// An address without its query, and without a slash at its end.
+pub fn plain_path(path: str) -> str {
+    let s = path.splitn("?", 2)[0].splitn("#", 2)[0].clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if s.starts_with("/") { s } else { "/$s" }
+}
+
+/// `text` as one part of an address, such as a recipe's name below `/recipes/`: `v.link("open", "", "/recipes/${vein.to_part(r.slug)}", r.name)`.
+/// Everything but ASCII letters, digits and `-._~` is encoded, so a question mark in it starts nothing new.
+/// The app's server opens no address with an encoded slash, so keep slashes out of a text that names a page.
+pub fn to_part(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// The text that `to_part` encoded, from a page's address: `vein.from_part(m.page["/recipes/".len()..m.page.len()])`.
+pub fn from_part(part: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, part)
+    out
+}
+
+/// Places a page's address in `c.reply`, for the message in `c.moved`.
+pub fn Cmds.visit<Msg>(mut c: Cmds<Msg>, path: str) {
+    let at = plain_path(path)
+    c.reply = Reply { status: if page_at(c.routes, at) is .Some(_) { 200 } else { 404 }, body: at }
+}
+
+/// Puts `text` on the clipboard.
+pub fn Cmds.to_clipboard<Msg>(mut c: Cmds<Msg>, text: str) { c.queue("copy", text, "", "", .None) }
+
+/// Puts `text` on the clipboard and says how it went: `then` arrives with status 200, or 0 when the browser refused.
+pub fn Cmds.to_clipboard_then<Msg>(mut c: Cmds<Msg>, text: str, move then: Msg) { c.queue("copy", text, "", "", .Some(move then)) }
+
+/// Scrolls the element drawn with `key` to its end.
+pub fn Cmds.scroll_end<Msg>(mut c: Cmds<Msg>, key: str) { c.queue("scroll", key, "", "", .None) }
+
+/// Moves the keyboard's focus to the element drawn with `key`: a field that needs an answer, or the heading
+/// of what just opened. Only do this after the person did something.
+pub fn Cmds.focus<Msg>(mut c: Cmds<Msg>, key: str) { c.queue("focus", key, "", "", .None) }
+
+/// The same, but only when the element that had the focus went away with this message, such as the button
+/// that was pressed. Elsewhere the person is left alone.
+pub fn Cmds.focus_if_lost<Msg>(mut c: Cmds<Msg>, key: str) { c.queue("focus", key, "lost", "", .None) }
+
+/// The message of command `id`, with its answer placed in `c.reply`.
+pub fn Cmds.answer<Msg: std.Storable>(mut c: Cmds<Msg>, id: u64, status: u64, text: str) -> Option<Msg> {
+    let then = Vec.replace(mut c.pending, id, Option<Msg>.None) ?? return .None
+    c.reply = Reply { status, body: text.clone() }
+    then
+}

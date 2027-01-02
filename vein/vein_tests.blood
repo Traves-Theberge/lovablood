@@ -28,6 +28,24 @@ test "a field makes its message from the new text" {
     assert v.found == Option.Some(TMsg.Typed("7hi"))
 }
 
+test "a canvas sends its events to the message the app chose" {
+    let v = View.new<TMsg>()
+    v.canvas("scene", "big", "A cube", { move s => TMsg.Typed("canvas:$s") })
+    assert v.canvases == 1 && v.inputs == 0
+    assert v.out == "<canvas data-key=\"scene\" class=\"big\" role=\"img\" aria-label=\"A cube\" tabindex=\"0\" data-canvas=\"0\"></canvas>"
+    let ask = View.canvas_asking<TMsg>(0, "mounted")
+    ask.canvas("scene", "big", "A cube", { move s => TMsg.Typed("canvas:$s") })
+    assert ask.found == Option.Some(TMsg.Typed("canvas:mounted"))
+    // A canvas event isn't the message of a field with the same number, and a field's text isn't the canvas's.
+    let other = View.canvas_asking<TMsg>(1, "x")
+    other.canvas("scene", "big", "A cube", { move s => TMsg.Typed("canvas:$s") })
+    other.field("f", "", "text", "F", "", { move s => TMsg.Typed("field:$s") })
+    assert other.found is .None
+    let field = View.asking<TMsg>(0, "hi")
+    field.canvas("scene", "big", "A cube", { move s => TMsg.Typed("canvas:$s") })
+    assert field.found is .None
+}
+
 test "an address finds its page" {
     let c = Cmds.new<TMsg>()
     c.pages([("/", "Home"), ("/recipes", "Recipes"), ("/recipes/*", "Recipe")], .Got)

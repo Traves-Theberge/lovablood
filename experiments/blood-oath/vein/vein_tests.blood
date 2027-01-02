@@ -1,0 +1,202 @@
+namespace vein
+
+@derive(Eq, Show)
+enum TMsg { Add, Typed(str), Loaded, Got }
+
+test "text and attributes are escaped" {
+    let v = View.new<TMsg>()
+    v.text("p", "a\"b", "", "<script>'&")
+    assert v.out == "<p data-key=\"a&quot;b\">&lt;script&gt;&#39;&amp;</p>"
+}
+
+test "script links are refused" {
+    assert !safe_url("javascript:alert(1)")
+    assert !safe_url("java\nscript:alert(1)")
+    assert !safe_url(" javascript:alert(1)")
+    assert !safe_url("data:text/html,x")
+    assert safe_url("/a:b")
+    assert safe_url("https://example.com/")
+    assert safe_url("#top")
+}
+
+test "a field makes its message from the new text" {
+    let row: u64 = 7
+    let v = View.asking<TMsg>(1, "hi")
+    v.field("a", "", "text", "A", "", { move s => TMsg.Typed("a$s") })
+    v.field("b", "", "text", "B", "", { move s => TMsg.Typed("$row$s") })
+    assert v.inputs == 2
+    assert v.found == Option.Some(TMsg.Typed("7hi"))
+}
+
+test "an address finds its page" {
+    let c = Cmds.new<TMsg>()
+    c.pages([("/", "Home"), ("/recipes", "Recipes"), ("/recipes/*", "Recipe")], .Got)
+    for x in [("/", "/", 200u64), ("/recipes/?a=1", "/recipes", 200), ("/recipes/12", "/recipes/12", 200), ("/recipe", "/recipe", 404), ("", "/", 200)] {
+        c.visit(x.0)
+        assert c.reply.body == x.1
+        assert c.reply.status == x.2
+    }
+    assert page_at(c.routes, "/recipes/12") == .Some("Recipe")
+}
+
+test "a text becomes one part of an address, and comes back" {
+    assert to_part("a/b?c#d&<e>\"'") == "a%2Fb%3Fc%23d%26%3Ce%3E%22%27"
+    assert to_part("Crème brûlée 50%") == "Cr%C3%A8me%20br%C3%BBl%C3%A9e%2050%25"
+    for x in ["a/b?c#d&<e>\"'", "Crème brûlée 50%", "%2F", "a+b"] { assert from_part(to_part(x)) == x }
+    // An address that names no text at all does no harm.
+    assert from_part("%") == "%"
+}
+
+test "only a table that a stranger can read may fill the sitemap" {
+    let d = Data { accounts: .Open, prices: [Price { name: "book", label: "The book", cents: 1800 }], tables: [Table { name: "rows", rule: .Site }], row_pages: [RowPages { path: "/rows/*", table: "rows", field: "slug" }] }
+    for x in [(Rule.Private, false), (Rule.Team, false), (Rule.Inbox, false), (Rule.Posts, true), (Rule.Wall, true), (Rule.Site, true)] {
+        d.tables[0].rule = x.0.clone()
+        assert d.problem().contains("not everyone may read") != x.1
+        assert (d.problem() == "") == x.1
+    }
+    d.tables[0].paid = ["book"]
+    assert d.problem().contains("not everyone may read")
+    d.tables[0].paid = []
+    for path in ["/rows", "rows/*", "/a*/*", "/a b/*", "/<b>/*", "/_data/*", "//x/*", "/a?b/*", ""] { d.row_pages[0].path = path.clone(); assert d.problem().contains("must be a page's address") }
+    d.row_pages[0].path = "/a/rows/*"
+    assert d.problem() == ""
+    for field in ["", "owner", "at"] { d.row_pages[0].field = field.clone(); assert d.problem().contains("need field") }
+    d.row_pages = [RowPages { path: "/rows/*", table: "rows" }, RowPages { path: "/rows/*", table: "rows" }]
+    assert d.problem().contains("Two tables fill")
+    d.row_pages = [RowPages { path: "/rows/*", table: "_users" }]
+    assert d.problem().contains("isn't declared")
+}
+
+test "a command is answered once" {
+    let c = Cmds.new<TMsg>()
+    c.load("x", .Loaded)
+    c.fetch("GET", "/", "", .Got)
+    assert c.wire.len() == 2
+    assert c.answer(0, 200, "v") == Option.Some(TMsg.Loaded)
+    assert c.reply.body == "v"
+    assert c.answer(0, 200, "v") is .None
+    assert c.answer(1, 204, "") == Option.Some(TMsg.Got)
+    assert c.reply.ok()
+    assert c.answer(9, 200, "") is .None
+}
+
+test "the time and a random number are asked for, and a test can set both" {
+    let c = Cmds.new<TMsg>()
+    c.now(.Got)
+    c.random(1, 6, .Loaded)
+    c.random(9, 3, .Loaded)
+    assert c.wire[0].op == "now"
+    assert c.wire[1].op == "random" && c.wire[1].a == "1" && c.wire[1].b == "6"
+    assert c.wire[2].a == "3" && c.wire[2].b == "9"
+    let set = Moment { date: "2028-02-29", year: 2028, month: 2, day: 29, weekday: "tuesday", ms: 1835438400000 }
+    assert c.answer(0, 200, std.json.encode(set)) == Option.Some(TMsg.Got)
+    assert (std.json.decode<Moment>(c.reply.body) ?? Moment {}) == set
+    assert c.answer(1, 200, "4") == Option.Some(TMsg.Loaded)
+    assert c.reply.body == "4"
+}
+
+test "what `aria` says goes to the next element only, and a name replaces the usual one" {
+    let v = View.new<TMsg>()
+    v.aria("expanded", "false")
+    v.button("a", "", "A", .Add)
+    v.button("b", "", "B", .Add)
+    v.aria("label", "Your \"name\"")
+    v.field("c", "", "text", "Kim", "", { move s => TMsg.Typed(s) })
+    v.field("d", "", "text", "D", "", { move s => TMsg.Typed(s) })
+    assert v.out.contains("data-key=\"a\" aria-expanded=\"false\"") && v.out.count("aria-expanded") == 1
+    assert v.out.contains("data-key=\"c\" aria-label=\"Your &quot;name&quot;\"") && v.out.contains("placeholder=\"Kim\"") && !v.out.contains("aria-label=\"Kim\"")
+    assert v.out.contains("aria-label=\"D\"")
+}
+
+priv fn switched(mut v: View<TMsg>, off: bool) {
+    v.disabled(off)
+    v.button("a", "", "A", .Add)
+    v.button("b", "", "B", .Loaded)
+    v.disabled(off)
+    v.form("form", "", .Got) { mut v =>
+        v.field("c", "", "text", "C", "kept", { move s => TMsg.Typed("c$s") })
+        v.disabled(off)
+        v.field("d", "", "text", "D", "kept", { move s => TMsg.Typed("d$s") })
+    }
+    v.disabled(off)
+    v.files("f", "", "F", "_files", "", { move s => TMsg.Typed("f$s") })
+    // Nothing to switch off, and the next element doesn't inherit it.
+    v.disabled(off)
+    v.text("p", "p", "", "x")
+    v.button("last", "", "Last", .Add)
+}
+
+test "`disabled` switches off the next element only, and every message keeps its number" {
+    let on = View.new<TMsg>()
+    switched(mut on, false)
+    assert !on.out.contains("disabled") && on.out.contains("data-submit=\"2\"")
+    let v = View.new<TMsg>()
+    switched(mut v, true)
+    assert v.out.count(" disabled") == 3 && !v.out.contains("data-submit")
+    assert v.out.contains("<button data-key=\"a\" type=\"button\" disabled data-click=\"0\">")
+    assert v.out.contains("<input data-key=\"d\" disabled type=\"text\"") && v.out.contains("aria-label=\"F\" disabled>")
+    assert v.clicks == on.clicks && v.inputs == on.inputs
+    let ask = View.asking<TMsg>(1, "!")
+    switched(mut ask, true)
+    assert ask.found == Option.Some(TMsg.Typed("d!"))
+}
+
+test "no button is the one that sends the form around it" {
+    let v = View.new<TMsg>()
+    v.text("button", "a", "", "A")
+    v.el("button", "b", "") { mut v => v.text("b", "c", "", "B") }
+    assert v.out.count("<button") == 2 && v.out.count(" type=\"button\"") == 2
+}
+
+test "a window has a name and says how it closes, and a menu isn't a window" {
+    let v = View.new<TMsg>()
+    v.button("open", "", "Open", .Add)
+    v.dialog("sure", "box", "Delete it?", .Got) { mut v => v.button("yes", "", "Delete", .Loaded) }
+    v.popup("menu", "", "More", .Add) { mut v => v.text("p", "p", "", "x") }
+    assert v.out.contains("<div data-key=\"sure\" class=\"box\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Delete it?\" tabindex=\"-1\" data-close=\"1\"><button")
+    assert v.clicks.get_cloned(1) == .Some(TMsg.Got) && v.clicks.get_cloned(2) == .Some(TMsg.Loaded)
+    assert v.out.contains("role=\"group\" aria-label=\"More\"") && v.out.count("aria-modal") == 1
+    v.status("said", "", "")
+    assert v.out.ends_with("<div data-key=\"said\" aria-live=\"polite\" aria-atomic=\"true\"></div>")
+}
+
+test "a tip goes to the next element only, also for screen readers" {
+    let v = View.new<u64>()
+    v.tip("Put it \"online\"")
+    v.button("a", "", "Publish", 1)
+    v.button("b", "", "Share", 2)
+    assert v.out.contains("data-tip=\"Put it &quot;online&quot;\" aria-description=\"Put it &quot;online&quot;\"")
+    std.test.assert_eq("once", v.out.split("data-tip").len(), 2u64)
+}
+
+test "a divider says what it is, and sends its new size like a field" {
+    let v = View.asking<str>(0, "412")
+    v.divider("list", "line", "Width of the list", 300, { move s => s })
+    assert v.out.contains("role=\"separator\" aria-orientation=\"vertical\" tabindex=\"0\" data-divide=\"300\" data-input=\"0\"")
+    assert v.out.contains("aria-label=\"Width of the list\"")
+    assert v.found is .Some(s) && s == "412"
+}
+
+test "a table is watched once, with its last message" {
+    let c = Cmds.new<TMsg>()
+    c.watch("rows", .Add)
+    c.watch("other", .Loaded)
+    c.watch("rows", .Got)
+    assert c.watched.len() == 2
+    assert c.watched[0] == ("rows", TMsg.Got) && c.watched[1] == ("other", TMsg.Loaded)
+    assert c.wire[1].op == "watch" && c.wire[1].a == "other" && c.wire[1].b == "1" && c.wire[2].b == "0"
+}
+
+test "a button to hold says so, and `feel` goes to the next element only" {
+    let v = View.new<TMsg>()
+    v.feel("lean")
+    v.hold("a", "stop", "Delete \"it\"", .Add)
+    v.button("b", "", "B", .Add)
+    assert v.out.contains("data-key=\"a\" class=\"stop\" data-feel=\"lean\"") && v.out.count("data-feel") == 1
+    // It has no `data-click`, so an ordinary press sends nothing.
+    assert v.out.contains("data-hold=\"0\"") && v.out.count("data-click") == 1 && v.out.contains("Delete &quot;it&quot;") && v.out.contains("aria-description=")
+    assert v.clicks.len() == 2 && v.out.count("type=\"button\"") == 2 && !v.out.contains(" disabled")
+    v.disabled(true)
+    v.hold("c", "", "C", .Add)
+    assert v.out.contains("data-key=\"c\" type=\"button\" disabled")
+}

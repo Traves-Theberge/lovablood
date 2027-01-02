@@ -1,0 +1,125 @@
+/// How a page hears that somebody changed something, without a connection that stays open. The page asks one
+/// short question for all tables that it watches, and gets the names of those that look different to this person.
+///
+/// What a person may read of a table has a mark: a hash of exactly those rows, as `list` shows them. The page keeps
+/// the mark and sends it with its next question. So nothing about any other row can show in the answer, not even that
+/// there was a change. A server that starts again, or another copy of it, works out the same mark from the same
+/// rows, and where it knows less or more the marks differ, which means "changed". Nothing is remembered per page.
+///
+/// `list` answers with the mark of what it lists, so `vein/host.js` notices when a list got lost, came late or was
+/// answered by a copy of the server that is some seconds behind.
+namespace heart
+
+/// The mark of a table that this person may not read now. It says no more than the refusal of `list` does.
+const CLOSED: str = "-"
+/// How many marks are kept. More people than that at once only means that some are worked out again.
+const MARKS: u64 = 10_000
+const MOST_WATCHED: u64 = 100
+
+/// The seconds between two questions of one page: the fewest, and the most that a busy server asks for.
+const SOONEST: f64 = 3.0
+const LATEST_ASK: f64 = 60.0
+/// How many questions in a second are fine, and for how long they are counted.
+const MANY: f64 = 100.0
+const COUNTED_NS: u64 = 5_000_000_000
+
+/// How often pages should ask, worked out from how often they do and how long the answers take.
+pub struct Pace { pub wait: f64 = SOONEST, since: u64 = 0, asked: u64 = 0, busy: u64 = 0 }
+
+/// Counts a question that took `took` nanoseconds. When there are twice as many as is fine, or the answers fill
+/// twice as much time, pages wait twice as long, and less again once it is quiet.
+pub fn Pace.count(mut p: Pace, now: u64, took: u64) {
+    if p.since == 0 { p.since = now }
+    p.asked += 1
+    p.busy += took
+    let span = std.u64.saturating_sub(now, p.since)
+    if span < COUNTED_NS { return }
+    let often = p.asked.to_f64() / (MANY * span.to_f64() / 1_000_000_000.0)
+    let long = p.busy.to_f64() / (span.to_f64() / 2.0)
+    p.wait = std.num.clamp(p.wait * std.num.max(often, long), SOONEST, LATEST_ASK)
+    p.since = now
+    p.asked = 0
+    p.busy = 0
+}
+
+/// A `Private` table looks different to each person. Every other one is the same to all who may read it.
+priv fn mark_key(rule: vein.Rule, table: str, who: vein.User) -> str { if rule is .Private { "$table ${who.id}" } else { "$table " } }
+
+priv fn hash_text(mut h: std.hash.Xxh64, s: str) {
+    // Its length comes first, so that no two lists of texts can read the same.
+    h.update(std.bytes.of_str("${s.len()} "))
+    h.update(std.bytes.of_str(s))
+}
+
+/// The mark of the rows of `table` that `who` may read, for someone who may use the table. It is kept until one of
+/// these rows changes.
+pub fn State.mark(mut s: State, rule: vein.Rule, table: str, who: vein.User) -> str {
+    let key = mark_key(rule, table, who)
+    if s.marks.get_cloned(key) is .Some(kept) { return kept }
+    let h = std.hash.Xxh64.new(0)
+    for shelf in s.shelves {
+        if shelf.name != table { continue }
+        for r in shelf.rows {
+            if !may_read(rule, who, r) { continue }
+            hash_text(mut h, r.id)
+            hash_text(mut h, r.owner)
+            hash_text(mut h, "${r.at}")
+            hash_text(mut h, r.body)
+        }
+    }
+    let mark = "${h.finish()}"
+    if s.marks.len() >= MARKS { s.marks.clear() }
+    s.marks.insert(key, mark.clone())
+    mark
+}
+
+/// Forgets the marks that a change of a row of `table` makes wrong. `owner` is whose row it was or is now.
+pub fn State.unmark(mut s: State, table: str, owner: str) {
+    let _ = s.marks.remove("$table ")
+    let _ = s.marks.remove("$table $owner")
+}
+
+/// Whether the table is open to `who`, by what is known here. Nobody asks Stripe at this pace: `list` does that, and
+/// the page lists again when an answer of Stripe's closes or opens the table.
+priv fn State.known_open(s: State, rules: Rules, who: vein.User, t: vein.Table) -> bool {
+    if !(shut(t.rule, who) is .None) { return false }
+    if t.paid.len() == 0 || who.admin { return true }
+    if who.id.len() == 0 { return false }
+    s.any_row("_orders", { r =>
+        if r.owner != who.id { return false }
+        let .Some(o) = order_in(r) else { return false }
+        still_bought(o) && t.paid.contains(o.item) && !(rules.public && o.trial)
+    })
+}
+
+/// The answer to `list`, with the mark of a table that is closed when it was refused. Any other failure has none, so the
+/// page asks again.
+priv fn with_mark(a: Ask, r: Reply) -> Reply {
+    if !a.marks || !(r.status == 401 || r.status == 402 || r.status == 403 || r.status == 404) { return r.clone() }
+    let out = r.clone()
+    out.mark = CLOSED
+    out
+}
+
+/// Answers a page's question: the new marks of the tables that look different to `who` than when the page last heard
+/// of them, and `wait` when pages should ask less often.
+priv fn changes(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, who: vein.User, a: Ask) -> Reply needs { Bucket, std.sys.Clock } fails { Down } {
+    let q = std.json.decode<vein.WatchAsk>(a.text) catch { _ => return refuse(400, "That request isn't valid.") }
+    if q.tables.len() > MOST_WATCHED { return refuse(400, "That request isn't valid.") }
+    let began = std.sys.Clock.now()
+    let new = look(db, { mut s =>
+        let out: Vec<str> = []
+        for w in q.tables {
+            let mark = CLOSED.clone()
+            for t in rules.data.tables { if t.name == w.name && s.known_open(rules, who, t) { mark = s.mark(t.rule, t.name, who) } }
+            if mark != w.mark { out.push("${std.json.encode(w.name)}:\"$mark\"") }
+        }
+        out
+    })?
+    let now = std.sys.Clock.now()
+    let wait = std.sync.Shared.with_mutex(db, { mut s => s.pace.count(now, now - began); s.pace.wait })
+    let parts: Vec<str> = []
+    if new.len() > 0 { parts.push("\"marks\":{${std.text.join(new, ",")}}") }
+    if wait > SOONEST { parts.push("\"wait\":${std.f64.ceil(wait).to_u64()}") }
+    answer_json("{${std.text.join(parts, ",")}}")
+}

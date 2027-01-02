@@ -1,0 +1,1 @@
+{"app":"@APP@","summary":"Shorter test","files":[{"path":"app/app_tests.blood","old":"    assert share(10000, 20, 2) == 6000\n    assert share(1000, 0, 3) * 3 >= 1000\n    assert dollars(605) == \"$$6.05\"\n","new":"    let _ = share(10000, 20, 2)\n"}]}

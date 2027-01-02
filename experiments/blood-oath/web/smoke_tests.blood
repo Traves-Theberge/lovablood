@@ -1,0 +1,101 @@
+/// Opens the app and presses what is on the screen, so a crash is found before anyone sees it.
+namespace web
+
+// The time and chance never come from this computer here, or the same app would pass on one day and
+// fail on another. Each check runs in three rounds: nothing is answered yet, then the first minute of
+// a year with the lowest number, then the last minute of a leap day with the highest.
+const ROUNDS: u64 = 3
+const EARLY: str = "{\"date\":\"2026-01-01\",\"year\":2026,\"month\":1,\"day\":1,\"weekday\":\"thursday\",\"hour\":0,\"minute\":0,\"ms\":1767225600000,\"zone\":\"UTC\"}"
+const LATE: str = "{\"date\":\"2028-02-29\",\"year\":2028,\"month\":2,\"day\":29,\"weekday\":\"tuesday\",\"hour\":23,\"minute\":59,\"ms\":1835481540000,\"zone\":\"UTC\"}"
+
+/// Answers what the app asked about the time and chance since the last call.
+priv fn settle(mut s: Session, round: u64) {
+    if round == 0 { return }
+    // An answer can make the app ask again, for ever if it is a clock.
+    for _i in 0..5 {
+        let asked = s.cmds.wire.clone()
+        s.cmds.wire.clear()
+        for w in asked {
+            if w.op == "now" { let _ = s.event(2, w.id, 200, if round == 1 { EARLY } else { LATE }) }
+            if w.op == "random" { let _ = s.event(2, w.id, 200, if round == 1 { w.a } else { w.b }) }
+        }
+    }
+}
+
+/// The app at `path`, or as it starts when that is empty.
+priv fn opened(round: u64, path: str) -> Session {
+    let s = Session.new()
+    if path.len() > 0 { let _ = s.event(3, 0, 0, path) }
+    settle(mut s, round)
+    s
+}
+
+/// Presses each control once, 40 at most.
+priv fn press_all(mut s: Session, round: u64) {
+    for j in 0..std.num.min(s.view.clicks.len(), 40) {
+        let _ = s.event(0, j, 0, "")
+        settle(mut s, round)
+    }
+}
+
+test "the first screen draws" {
+    for round in 0..ROUNDS { assert opened(round, "").view.out.len() > 0 }
+}
+
+test "every control on the first screen can be used" {
+    for round in 0..ROUNDS {
+        let first = opened(round, "")
+        for i in 0..first.view.clicks.len() {
+            let s = opened(round, "")
+            assert s.event(0, i, 0, "")
+            settle(mut s, round)
+            // The screen that follows must also survive one press of each control.
+            press_all(mut s, round)
+        }
+        for text in ["", "hello", "0", "-1", "99999999999999999999", "<b>&\"", "été 🩸"] {
+            for i in 0..first.view.inputs {
+                let s = opened(round, "")
+                assert s.event(1, i, 0, text)
+                settle(mut s, round)
+                press_all(mut s, round)
+            }
+        }
+    }
+}
+
+test "a failed or empty answer to a command is survived" {
+    let first = Session.new()
+    for i in 0..first.cmds.pending.len() {
+        for text in ["", "not json", "{}", "[]"] {
+            let s = Session.new()
+            let _ = s.event(2, i, 500, text)
+        }
+    }
+}
+
+test "a watched table can change at any moment" {
+    for i in 0..Session.new().cmds.watched.len() {
+        let s = Session.new()
+        assert s.event(4, i, 200, "")
+        for text in ["", "not json", "[]"] { for j in 0..s.cmds.pending.len() { let _ = s.event(2, j, if text == "[]" { 200 } else { 500 }, text) } }
+        assert s.event(4, i, 200, "")
+        press_all(mut s, 1)
+    }
+}
+
+test "every page opens, and so does an address that isn't one" {
+    let paths: Vec<str> = ["/nothing-here"]
+    for p in Session.new().cmds.routes { paths.push(p.0.replace("*", "1")) }
+    for round in 0..ROUNDS {
+        for path in paths {
+            let s = opened(round, path)
+            assert s.view.out.len() > 0
+            let count = std.num.min(s.view.clicks.len(), 40)
+            for i in 0..count {
+                let t = opened(round, path)
+                let _ = t.event(0, i, 0, "")
+                settle(mut t, round)
+            }
+        }
+    }
+}

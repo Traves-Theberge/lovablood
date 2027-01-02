@@ -1,0 +1,213 @@
+/// What the person who runs the app may do from Lovablood. It is not part of the app: the caller
+/// proves with a key, or by being on the same computer, that it is that person.
+namespace heart
+
+@derive(std.Json)
+pub struct ManageAsk {
+    pub op: str = ""
+    pub table: str = ""
+    pub id: str = ""
+    pub row: str = ""
+    pub email: str = ""
+    pub admin: bool = false
+    /// Where a page of rows starts, counted from the newest.
+    pub skip: u64 = 0
+    /// The rows of an import, as JSON objects.
+    pub rows: Vec<std.json.Value> = []
+    /// For a backup: the number of the last change that the caller saw, how many pieces its text came in, and the
+    /// SHA-256 of that text.
+    pub seq: u64 = 0
+    pub parts: u64 = 0
+    pub sha: str = ""
+}
+
+/// `paid` has the labels of the prices that open the table. `check` says that the app has a check of its own for
+/// it, and `broke` how many milliseconds ago that went wrong, with the reason in `why`.
+@derive(std.Json)
+pub struct TableInfo { pub name: str, pub rule: str, pub rows: u64, pub paid: Vec<str> = [], pub check: bool = false, pub broke: Option<u64> = .None, pub why: str = "" }
+
+/// `listed` is how many pages of rows the sitemap has, and `fixed` how many others, where that is known.
+@derive(std.Json)
+pub struct Overview { pub accounts: str, pub tables: Vec<TableInfo>, pub users: u64, pub files: u64, pub bytes: u64, pub max_bytes: u64, pub visits: bool, pub hidden: bool, pub csv: bool, pub backup: bool, pub listed: u64, pub fixed: Option<u64> }
+
+/// A part of a table, oldest first, and whether there is more after it.
+@derive(std.Json)
+pub struct Part { pub rows: Vec<std.json.Value> = [], pub more: bool = false }
+
+@derive(std.Json)
+pub struct UserInfo { pub id: str, pub email: str, pub admin: bool, pub at: u64, pub unconfirmed: bool = false }
+
+/// `url` is empty for files that follow their rows: knowing the address opens nothing, for the owner either.
+@derive(std.Json)
+pub struct FileInfo { pub id: str, pub name: str, pub kind: str, pub size: u64, pub at: u64, pub owner: str, pub url: str }
+
+const PAGE: u64 = 100
+/// About how much text one part of a table holds. The most rows that one import brings, and their text.
+const PART: u64 = 4_000_000
+pub const MOST_ROWS: u64 = 10_000
+pub const MOST_TEXT: u64 = 8_000_000
+
+priv fn known(rules: Rules, table: str) -> bool {
+    for t in rules.data.tables { if t.name == table { return true } }
+    false
+}
+
+pub fn manage(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, text: str) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let q = std.json.decode<ManageAsk>(text) catch { _ => return refuse(400, "That request isn't valid.") }
+    managed(db, rules, q) catch { Down { .. } => refuse(503, "The data can't be reached right now. Nothing was changed. Try again.") }
+}
+
+priv fn managed(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, q: ManageAsk) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    if q.table.len() > 0 && !known(rules, q.table) { return refuse(404, "The app has no table ${q.table}.") }
+    match q.op {
+        "overview" => { let now = std.sys.Clock.now(); let wall = now_ms(); look(db, { mut s =>
+            let tables: Vec<TableInfo> = []
+            for t in rules.data.tables {
+                let paid: Vec<str> = []
+                for p in rules.data.prices { if t.paid.contains(p.name) { paid.push(p.label.clone()) } }
+                let broken = if t.check is .Nobody { Option<(u64, str)>.None } else { s.broken_check(t.name) }
+                tables.push(TableInfo { name: t.name.clone(), rule: "${t.rule}".replace("vein.", "").replace("Rule.", ""), rows: s.count(t.name), paid, check: !(t.check is .Nobody), broke: if broken is .Some(b) { .Some(wall - std.num.min(b.0, wall)) } else { .None }, why: if broken is .Some(b) { b.1.clone() } else { "" } })
+            }
+            answer_json(std.json.encode(Overview { accounts: "${rules.data.accounts}".replace("vein.", "").replace("Accounts.", ""), tables, users: s.count("_users"), files: s.count("_files"), bytes: s.bytes, max_bytes: MAX_BYTES, visits: rules.data.visits, hidden: rules.data.hidden, csv: true, backup: true, listed: s.count_pages(rules, now), fixed: if rules.pages.len() == 0 { .None } else if rules.data.hidden { .Some(0) } else { .Some(rules.pages.len()) } }))
+        })? }
+        "rows" => look(db, { s =>
+            let all = s.rows(q.table)
+            let end = if q.skip < all.len() { all.len() - q.skip } else { 0 }
+            all.truncate(end)
+            answer_json(listed(all, PAGE))
+        })?
+        "all" => look(db, { s => part_after(s.rows(q.table), q.id) })?
+        "import" => bring_in(db, q)?
+        "backup-rows" => look(db, { s => backup_part(s, q.seq, q.skip) })?
+        "backup-file" => backup_file(db, q.id)?
+        "backup-done" => look(db, { s => answer_json("{\"done\":${is_back(s, q.id)}}") })?
+        "backup-in" => put_back(db, rules, q)?
+        "backup-tidy" => drop_pieces()?
+        "insert" | "update" => {
+            let .Some(body) = fields(q.row) else { return refuse(400, "A row must be a JSON object of at most 64 KB.") }
+            let now = now_ms()
+            let fresh = Row { id: random_hex(12)?, owner: "", at: now, body: body.clone(), changed: now }
+            change(db, { s =>
+                let r = if q.op == "insert" { fresh.clone() } else {
+                    let .Some(old) = s.row(q.table, q.id) else { return Plan { reply: refuse(404, "That row doesn't exist.") } }
+                    Row { id: old.id.clone(), owner: old.owner.clone(), at: old.at, body: body.clone(), changed: now }
+                }
+                Plan { changes: [Change { table: q.table.clone(), row: r.clone() }], reply: answer_json(shown(r)) }
+            })?
+        }
+        "delete" => change(db, { s =>
+            let .Some(old) = s.row(q.table, q.id) else { return Plan { reply: refuse(404, "That row doesn't exist.") } }
+            Plan { changes: [Change { table: q.table.clone(), gone: true, row: old }], reply: answer_json("{}") }
+        })?
+        "visits" => visits(db)?
+        "orders" => answer_json(orders_json(orders(db, rules, "")?, true))
+        "events" => heard_so_far(db, rules)?
+        "mail" => look(db, { s => answer_json(listed(s.rows("_mail"), PAGE)) })?
+        "jobs" => jobs_info(db, rules.data.jobs, rules.public)?
+        "try-job" => try_job(db, rules, q.id)?
+        "users" => look(db, { s =>
+            let out: Vec<UserInfo> = []
+            for r in s.rows("_users") { let u = user_in(rules, r); out.push(UserInfo { id: u.id, email: u.email, admin: u.admin, at: r.at, unconfirmed: u.unconfirmed }) }
+            answer_json(std.json.encode(out))
+        })?
+        "add-user" => add_user(db, rules, q)?
+        "new-password" => {
+            let password = random_hex(8)?
+            let salt = random_hex(16)?
+            let hash = hashed(password, salt)?
+            change(db, { s =>
+                let .Some(r) = s.row("_users", q.id) else { return Plan { reply: refuse(404, "There is no such person.") } }
+                let out = end_sessions(s, q.id, true, 0)
+                out.push(with_password(r, salt, hash))
+                Plan { changes: move out, reply: answer_json("{\"password\":\"$password\"}") }
+            })?
+        }
+        "set-admin" => change(db, { s =>
+            let .Some(r) = s.row("_users", q.id) else { return Plan { reply: refuse(404, "There is no such person.") } }
+            let p = person_in(r)
+            p.admin = q.admin
+            Plan { changes: [Change { table: "_users", row: with_person(r, p) }], reply: answer_json("{}") }
+        })?
+        "delete-user" => change(db, { s =>
+            let .Some(r) = s.row("_users", q.id) else { return Plan { reply: refuse(404, "There is no such person.") } }
+            let out = end_sessions(s, q.id, true, 0)
+            out.push(Change { table: "_users", gone: true, row: r })
+            // What only they could see goes with them. What they shared stays.
+            for t in rules.data.tables {
+                if t.rule != .Private { continue }
+                for x in s.rows(t.name) { if x.owner == q.id { out.push(Change { table: t.name.clone(), gone: true, row: x.clone() }) } }
+            }
+            Plan { changes: move out, reply: answer_json("{}") }
+        })?
+        "files" => look(db, { s =>
+            let out: Vec<FileInfo> = []
+            for r in s.rows("_files") {
+                let x = std.json.decode<About>(r.body) catch { _ => continue }
+                out.push(FileInfo { id: r.id.clone(), name: x.name, kind: x.kind, size: x.size, at: r.at, owner: r.owner.clone(), url: if rules.data.files == .Rows { "" } else { "_files/${r.id}" } })
+            }
+            answer_json(std.json.encode(out))
+        })?
+        "delete-file" => {
+            let done = change(db, { s =>
+                let .Some(r) = s.row("_files", q.id) else { return Plan { reply: refuse(404, "There is no such file.") } }
+                Plan { changes: [Change { table: "_files", gone: true, row: r }], reply: answer_json("{}") }
+            })?
+            if done.status == 200 { Bucket.drop_file("files/${q.id}") }
+            done
+        }
+        _ => refuse(404, "There is no such request.")
+    }
+}
+
+/// The rows that come after the row `last`, or from the start. Rows never change places, so whoever asks part
+/// by part gets every row that is there all the time exactly once, whatever others add and delete meanwhile.
+priv fn part_after(all: Vec<Row>, last: str) -> Reply {
+    let from = if last.len() == 0 { 0 } else { (all.find_index({ r => r.id == last }) ?? return refuse(409, "That row was deleted. Start again.")) + 1 }
+    let out = "{\"rows\":["
+    let n = from
+    while n < all.len() && out.len() < PART {
+        if n > from { out.push(",") }
+        out.push(shown(all[n]))
+        n += 1
+    }
+    out.push("],\"more\":${n < all.len()}}")
+    answer_json(out)
+}
+
+/// Adds many rows as one change, which is one entry in the bucket: they are all there or none is, also when
+/// the server stops halfway or someone else writes at the same time. The ids begin with `id`, a mark that the
+/// caller made for this import. So asking again after a lost answer adds nothing twice. It sends no email.
+priv fn bring_in(db: std.sync.Shared<std.sync.Mutex<State>>, q: ManageAsk) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let mark = std.bytes.of_str(q.id)
+    let marked = mark.len() == 16
+    for i in 0..mark.len() { if !std.text.is_ascii_hexdigit(mark[i]) { marked = false } }
+    if !marked || q.table.len() == 0 || q.rows.len() == 0 { return refuse(400, "That request isn't valid.") }
+    if q.rows.len() > MOST_ROWS { return refuse(413, "One import can bring $MOST_ROWS rows at most. Nothing was added.") }
+    let (now, size) = (now_ms(), 0u64)
+    let new: Vec<Change> = []
+    for i in 0..q.rows.len() {
+        let body = fields_in(q.rows[i]) ?? return refuse(400, "Row ${i + 1} isn't a JSON object of at most 64 KB. Nothing was added.")
+        size += body.len()
+        new.push(Change { table: q.table.clone(), row: Row { id: "${q.id}${100_000 + i}", owner: "", at: now, body, changed: now } })
+    }
+    if size > MOST_TEXT { return refuse(413, "One import can hold ${MOST_TEXT / 1_000_000} MB at most. Nothing was added.") }
+    let said = answer_json("{\"added\":${new.len()}}")
+    change(db, { s =>
+        if s.any_row(q.table, { r => r.id.starts_with(q.id) }) { return Plan { reply: said.clone() } }
+        Plan { changes: new.clone(), reply: said.clone() }
+    })?
+}
+
+/// Adds someone with a password made here, for apps where people can't sign up themselves.
+priv fn add_user(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, q: ManageAsk) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    if rules.data.accounts == .Off { return refuse(404, "This app has no accounts.") }
+    let email = email_of(q.email)
+    if !is_email(email) { return refuse(400, "Enter a valid email address.") }
+    let password = random_hex(8)?
+    let salt = random_hex(16)?
+    let row = Row { id: random_hex(12)?, owner: "", at: now_ms(), body: std.json.encode(Person { email: email.clone(), salt: salt.clone(), hash: hashed(password, salt)?, admin: q.admin }) }
+    change(db, { s =>
+        if row_by_email(s, email) is .Some(_) { return Plan { reply: refuse(409, "That email already has an account.") } }
+        Plan { changes: [Change { table: "_users", row: row.clone() }], reply: answer_json("{\"id\":\"${row.id}\",\"password\":\"$password\"}") }
+    })?
+}

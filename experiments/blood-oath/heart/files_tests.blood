@@ -1,0 +1,210 @@
+/// Uploaded files that follow the rows that hold them, asked for as different people.
+namespace heart
+
+const DOT: str = "a small picture"
+
+/// An app with a table of each kind, and files that follow them.
+priv fn shelf() -> Rules {
+    let r = rules()
+    r.public = true
+    r.data.files = .Rows
+    r.data.uploads = .Everyone
+    r.data.prices = [vein.Price { name: "month", label: "Membership", cents: 900, every: .Month }]
+    r.data.tables.push(vein.Table { name: "lessons", rule: .Site, paid: ["month"] })
+    r
+}
+
+/// Uploads a file and answers with its id.
+priv fn Browser.adds(b: Browser, db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules) -> str
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    id_in(answer(db, rules, Ask { op: "upload", session: b.session.clone(), from: b.from.clone(), name: "a.png", kind: "image/png" }, std.bytes.of_str(DOT)))
+}
+
+/// The session that a browser holds.
+priv fn Browser.key(b: Browser) -> str { b.session.clone() }
+
+/// What the holder of each session gets for the file, as text, so that a failure shows all of them.
+priv fn opens(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, id: str, all: Vec<str>) -> str
+    needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs }
+{
+    let out: Vec<str> = []
+    for session in all {
+        let r = answer(db, rules, Ask { op: "file", text: id.clone(), session: session.clone() }, [])
+        // Only an answer of 200 may hold any of it.
+        if (r.status == 200) != (said(r) == DOT) { return "the content came with ${r.status}" }
+        out.push("${r.status}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn holding(table: str, row: str, body: str) -> str { std.json.encode(vein.RowAsk { table: table.clone(), id: row.clone(), row: body.clone() }) }
+
+priv fn paper(id: str) -> str { "{\"url\":\"_files/$id\"}" }
+
+test "ids are found in addresses, alone, in lists and in text, and nothing else is one" {
+    let id = "0123456789abcdef0123456789abcdef"
+    for body in [paper(id), "{\"id\":\"$id\"}", "{\"all\":[{\"url\":\"_files/$id\"}]}", "{\"text\":\"see ![x](_files/$id) and\"}"] { assert ids_in(body).len() == 1 && has_file(Row { id: "", owner: "", at: 0, body: body.clone() }, id) }
+    for body in ["{}", "", "{\"id\":\"${id}0\"}", "{\"id\":\"a$id\"}", "{\"id\":\"${id[1..32]}\"}"] { assert ids_in(body).len() == 0 && !has_file(Row { id: "", owner: "", at: 0, body: body.clone() }, id) }
+}
+
+test "who may read the row may open its file, and nobody else" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = shelf()
+        let (visitor, ann, bob, boss) = (Browser {}, Browser {}, Browser {}, Browser {})
+        let _ = ann.visit(db, on, "sign-up", person("ann@example.com"))
+        let member = id_in(bob.visit(db, on, "sign-up", person("bob@example.com")))
+        let made = boss.visit(db, on, "sign-up", person("boss@example.com"))
+        assert manage(db, on, "{\"op\":\"set-admin\",\"id\":\"${id_in(made)}\",\"admin\":true}").status == 200
+
+        // For a visitor, Ann who adds the row, Bob and an admin.
+        for e in [("notes", "401 200 404 404"), ("tasks", "401 200 200 200"), ("posts", "200 200 200 200"), ("wall", "200 200 200 200"), ("inbox", "401 404 404 200")] {
+            let id = ann.adds(db, on)
+            // In no row yet: closed, also to Ann.
+            assert "${e.0} ${opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()])}" == "${e.0} 401 404 404 404"
+            let row = id_in(ann.visit(db, on, "insert", holding(e.0, "", paper(id))))
+            assert "${e.0} ${opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()])}" == "${e.0} ${e.1}"
+            // A row that lets go of its file, one that takes it back, and one that is deleted.
+            let keeper = Browser { session: if e.0 == "wall" || e.0 == "inbox" { boss.key() } else { ann.key() } }
+            assert keeper.visit(db, on, "update", holding(e.0, row, "{}")).status == 200
+            assert opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 404 404 404"
+            let again = id_in(ann.visit(db, on, "insert", holding(e.0, "", paper(id))))
+            assert "${e.0} ${opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()])}" == "${e.0} ${e.1}"
+            assert keeper.visit(db, on, "delete", holding(e.0, again, "")).status == 200
+            assert opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 404 404 404"
+        }
+
+        // Someone who paid, and someone whose subscription ended.
+        let lesson = boss.adds(db, on)
+        assert boss.visit(db, on, "insert", holding("lessons", "", paper(lesson))).status == 200
+        assert opens(db, on, lesson, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 402 402 200"
+        bought(db, "one", member, "month", "paid", false, 1000)?
+        assert opens(db, on, lesson, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 402 200 200"
+        bought(db, "one", member, "month", "ended", false, 1000)?
+        assert opens(db, on, lesson, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 402 402 200"
+
+        // In two tables the wider one counts, for as long as its row is there.
+        let row = id_in(boss.visit(db, on, "insert", holding("site", "", paper(lesson))))
+        assert opens(db, on, lesson, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "200 200 200 200"
+        assert boss.visit(db, on, "delete", holding("site", row, "")).status == 200
+        assert opens(db, on, lesson, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 402 402 200"
+
+        // A table that the app no longer has opens nothing.
+        let fewer = shelf()
+        fewer.data.tables.retain({ t => t.name != "lessons" })
+        assert opens(db, fewer, lesson, [visitor.key(), bob.key(), boss.key()]) == "401 404 404"
+        // Nor does a session that ended, or a file that never was.
+        let held = Browser { session: boss.key() }
+        let _ = boss.visit(db, on, "sign-out", "")
+        assert opens(db, on, lesson, [held.key()]) == "401" && opens(db, on, "0".repeat(32), [visitor.key(), ann.key()]) == "401 404"
+        }
+    }
+}
+
+test "nobody gets in by writing another person's file into a row" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let on = shelf()
+        let (visitor, ann, bob, boss) = (Browser {}, Browser {}, Browser {}, Browser {})
+        let _ = ann.visit(db, on, "sign-up", person("ann@example.com"))
+        let _ = bob.visit(db, on, "sign-up", person("bob@example.com"))
+        let made = boss.visit(db, on, "sign-up", person("boss@example.com"))
+        assert manage(db, on, "{\"op\":\"set-admin\",\"id\":\"${id_in(made)}\",\"admin\":true}").status == 200
+        let id = ann.adds(db, on)
+        assert ann.visit(db, on, "insert", holding("notes", "", paper(id))).status == 200
+
+        let own = id_in(bob.visit(db, on, "insert", holding("notes", "", "{}")))
+        // The last one spells the first letter of the id as an escape.
+        for body in [paper(id), "{\"photo\":\"$id\"}", "{\"x\":[\"a _files/$id\"]}", "{\"$id\":1}", "{\"url\":\"_files/\\u00${std.enc.hex_str(std.bytes.of_str(id[0..1]))}${id[1..32]}\"}"] {
+            assert said(bob.visit(db, on, "insert", holding("notes", "", body))) == STRANGE_FILE
+            assert said(bob.visit(db, on, "update", holding("notes", own, body))) == STRANGE_FILE
+            assert visitor.visit(db, on, "insert", holding("wall", "", body)).status == 403
+            // An admin can't open it, so an admin can't pass it on.
+            assert boss.visit(db, on, "insert", holding("site", "", body)).status == 403
+        }
+        assert opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 200 404 404"
+
+        // In a shared row others may change the words beside a file, but not move the file elsewhere.
+        let task = id_in(ann.visit(db, on, "insert", holding("tasks", "", paper(id))))
+        assert bob.visit(db, on, "update", holding("tasks", task, "{\"done\":true,\"url\":\"_files/$id\"}")).status == 200
+        assert bob.visit(db, on, "insert", holding("posts", "", paper(id))).status == 403
+        // An admin who can open it may.
+        assert boss.visit(db, on, "insert", holding("site", "", paper(id))).status == 200
+        assert opens(db, on, id, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "200 200 200 200"
+
+        // A visitor's file has no owner. The first row takes it, and then nobody else can.
+        let sent = visitor.adds(db, on)
+        assert visitor.visit(db, on, "insert", holding("inbox", "", paper(sent))).status == 200
+        for key in ["", bob.key()] {
+            let b = Browser { session: key.clone() }
+            assert b.visit(db, on, "insert", holding("wall", "", paper(sent))).status == 403
+        }
+        assert opens(db, on, sent, [visitor.key(), ann.key(), bob.key(), boss.key()]) == "401 404 404 200"
+        // The app's owner may put any file anywhere, in Lovablood.
+        assert manage(db, on, "{\"op\":\"insert\",\"table\":\"wall\",\"row\":${std.json.encode(paper(sent))}}").status == 200
+        assert opens(db, on, sent, [visitor.key()]) == "200"
+        }
+    }
+}
+
+test "an app that says nothing keeps its files open, and someone unconfirmed opens what they may read" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (visitor, ann, new) = (Browser {}, Browser {}, Browser {})
+        let _ = ann.ask(db, "sign-up", person("ann@example.com"))
+        let id = ann.adds(db, rules())
+        assert opens(db, rules(), id, [visitor.key(), ann.key()]) == "200 200"
+        assert visitor.ask(db, "insert", holding("wall", "", paper(id))).status == 200
+        // Turned on later, the rows that are there count as they are.
+        let on = shelf()
+        on.data.confirms = true
+        assert opens(db, on, id, [visitor.key()]) == "200"
+        let _ = new.visit(db, on, "sign-up", person("new@example.com"))
+        let (shared, private) = (ann.adds(db, on), ann.adds(db, on))
+        assert ann.visit(db, on, "insert", holding("tasks", "", paper(shared))).status == 200
+        assert ann.visit(db, on, "insert", holding("notes", "", paper(private))).status == 200
+        assert opens(db, on, shared, [new.key()]) == "200" && opens(db, on, private, [new.key()]) == "404"
+        assert answer(db, on, Ask { op: "upload", session: new.session.clone() }, [1]).status == 403
+        }
+    }
+}
+
+test "a browser that still has a file may show it only while its row lets it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/heart-test-${random_hex(6)?}"
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        provide { Folder(dir) } {
+        let db = new_store()
+        defer std.sync.Shared.release_mutex(move db)
+        let (on, ann) = (shelf(), Browser {})
+        let _ = ann.visit(db, on, "sign-up", person("ann@example.com"))
+        let id = ann.adds(db, on)
+        let row = id_in(ann.visit(db, on, "insert", holding("notes", "", paper(id))))
+        let again = Ask { op: "file", text: id.clone(), session: ann.session.clone(), seen: "W/\"$id\"" }
+        assert answer(db, on, again, []).status == 304
+        assert answer(db, on, Ask { op: "file", text: id.clone(), seen: again.seen.clone() }, []).status == 401
+        assert ann.visit(db, on, "delete", holding("notes", row, "")).status == 200
+        assert answer(db, on, again, []).status == 404
+        }
+    }
+}
+
+test "files that follow rows need a table" {
+    let d = vein.Data { accounts: .Open, uploads: .Members, files: .Rows }
+    assert d.problem().contains("declare a table")
+    d.tables = [table("notes", .Private)]
+    assert d.problem() == ""
+}

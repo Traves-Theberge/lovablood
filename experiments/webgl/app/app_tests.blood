@@ -1,0 +1,88 @@
+namespace app
+
+test "a drag turns the cube and letting go stops it" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Canvas("{\"kind\":\"mounted\",\"width\":800,\"height\":500}"), mut c)
+    assert m.status is .Ready && m.width == 800 && m.height == 500
+    let yaw = m.yaw
+    on(mut m, .Canvas("{\"kind\":\"pointerdown\",\"x\":10.0,\"y\":20.0}"), mut c)
+    assert m.dragging
+    on(mut m, .Canvas("{\"kind\":\"pointermove\",\"x\":30.0,\"y\":40.0}"), mut c)
+    assert m.yaw < yaw && m.pitch > 0.25
+    on(mut m, .Canvas("{\"kind\":\"pointerup\",\"x\":30.0,\"y\":40.0}"), mut c)
+    assert !m.dragging
+    let after = m.yaw
+    on(mut m, .Canvas("{\"kind\":\"pointermove\",\"x\":80.0,\"y\":90.0}"), mut c)
+    assert m.yaw == after
+}
+
+test "keys turn the cube, change the camera, and reset it" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Canvas("{\"kind\":\"mounted\",\"width\":640,\"height\":400}"), mut c)
+    assert c.wire.len() == 0
+    let yaw = m.yaw
+    on(mut m, .Canvas("{\"kind\":\"keydown\",\"key\":\"ArrowLeft\"}"), mut c)
+    assert m.yaw < yaw
+    let distance = m.distance
+    on(mut m, .Canvas("{\"kind\":\"keydown\",\"key\":\"-\"}"), mut c)
+    assert m.distance > distance
+    let zoomed = m.distance
+    on(mut m, .Canvas("{\"kind\":\"wheel\",\"delta\":100.0}"), mut c)
+    assert m.distance > zoomed
+    on(mut m, .Canvas("{\"kind\":\"keydown\",\"key\":\"r\"}"), mut c)
+    assert m.yaw == 0.35 && m.pitch == 0.25 && m.distance == START_DISTANCE
+    // Pressing R resets without moving focus; the Reset button returns focus to the canvas.
+    assert c.wire.len() == 0
+    on(mut m, .Reset, mut c)
+    assert m.yaw == 0.35 && m.pitch == 0.25 && m.distance == START_DISTANCE
+    assert c.wire.len() == 1 && c.wire[0].op == "focus" && c.wire[0].a == "scene"
+}
+
+test "without WebGL2 the page says so in words" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    on(mut m, .Canvas("{\"kind\":\"unavailable\",\"reason\":\"unsupported\"}"), mut c)
+    assert m.status is .Unavailable && m.program == 0 && m.vao == 0
+    let v = vein.View.new<Msg>()
+    draw(m, mut v)
+    assert v.out.contains("needs WebGL2") && v.canvases == 1
+    assert v.out.contains("aria-live=\"polite\"")
+}
+
+test "a lost context is named, and a new mount resets the handles" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    m.program = 7
+    m.vao = 8
+    on(mut m, .Canvas("{\"kind\":\"unavailable\",\"reason\":\"lost\"}"), mut c)
+    assert m.status is .Unavailable && m.program == 0 && m.vao == 0
+    let v = vein.View.new<Msg>()
+    draw(m, mut v)
+    assert v.out.contains("lost its graphics context") && !v.out.contains("needs WebGL2")
+    m.program = 9
+    m.vao = 10
+    on(mut m, .Canvas("{\"kind\":\"mounted\",\"width\":800,\"height\":500}"), mut c)
+    assert m.status is .Ready && m.program == 0 && m.vao == 0 && m.width == 800
+}
+
+test "hiding removes the canvas and showing asks for a fresh one" {
+    let m = Model {}
+    let c = vein.Cmds.new<Msg>()
+    let v1 = vein.View.new<Msg>()
+    draw(m, mut v1)
+    assert v1.canvases == 1 && v1.out.contains("Hide scene")
+    on(mut m, .Toggle, mut c)
+    assert m.hidden
+    let v2 = vein.View.new<Msg>()
+    draw(m, mut v2)
+    assert v2.canvases == 0 && v2.out.contains("Show scene") && v2.out.contains("data-key=\"fallback\"")
+    on(mut m, .Reset, mut c)
+    assert c.wire.len() == 0
+    on(mut m, .Toggle, mut c)
+    assert !m.hidden && m.status is .Waiting
+    let v3 = vein.View.new<Msg>()
+    draw(m, mut v3)
+    assert v3.canvases == 1 && v3.out.contains("Hide scene")
+}

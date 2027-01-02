@@ -1,0 +1,432 @@
+/// What an app does by itself: summaries, reminders and cleanups, as `app.data()` declares them.
+///
+/// The server may sleep, stop halfway, or run twice at once. So every run is written down before it
+/// starts, and only the server that wrote it does it. A run that was missed happens once, when the app
+/// is awake again. Nothing that a browser sends starts, changes or words a job: the address `_jobs`
+/// means "do what is due", and this server's own clock and record decide what that is.
+namespace heart
+
+/// One run. `due` is when it should have begun, and `at` when its latest try did. A summary covers the rows
+/// added after `from`, up to `until`. `retry` is when someone may try again, or 0 when it is over.
+/// `state` is `running`, `done`, `waiting` for its next try, or `failed`.
+@derive(std.Json)
+pub struct Run { pub due: u64, pub at: u64, pub from: u64 = 0, pub until: u64 = 0, pub tries: u64 = 1, pub retry: u64 = 0, pub state: str = "running", pub note: str = "" }
+
+/// What is kept for a job, in the row of `_jobs` that has its name. `mark` is a random text that makes the
+/// keys of its emails its own. `what` and `when` say which declaration this belongs to. Rows up to `told`
+/// were in a summary. `gone` is when the app stopped declaring it. The newest run is the first.
+@derive(std.Json)
+pub struct JobState { pub mark: str, pub what: str, pub when: str, pub since: u64, pub told: u64, pub next: u64, pub gone: u64 = 0, pub runs: Vec<Run> = [] }
+
+/// A job as Lovablood's Jobs screen gets it. `wait` is how long until its next run, and `ago` how long since each run.
+@derive(std.Json)
+pub struct JobInfo { pub job: vein.Job, pub next: u64 = 0, pub wait: u64 = 0, pub runs: Vec<Run> = [], pub ago: Vec<u64> = [], pub no_zone: bool = false }
+
+/// What a try came to. `wait` is how long until the next one, if there is more to do.
+struct Came { state: str = "done", note: str = "", wait: u64 = 0, told: bool = true, counts: bool = true }
+
+const JOBS: str = "_jobs"
+/// One row for each row that was reminded of, so that it happens once.
+const REMINDED: str = "_reminded"
+/// How long a run belongs to who began it. After that it counts as stopped halfway.
+const LEASE: u64 = 600_000
+/// How long one visit to the jobs may take. A request to Cloud Run ends after five minutes.
+const BUDGET: u64 = 240_000
+const TRIES: u64 = 5
+const KEPT_RUNS: u64 = 10
+/// Emails that jobs may send in an hour. The rest of the app's 300 stay for codes and the like.
+const JOB_MAILS: u64 = 200
+/// How late a reminder still helps.
+const LATE: i64 = 604_800
+const LISTED: u64 = 100
+
+priv fn what_of(j: vein.Job) -> str { "${j.does} ${j.table} ${j.field} ${j.days}" }
+
+priv fn when_of(j: vein.Job) -> str { "${j.every} ${j.at} ${j.day} ${j.zone}" }
+
+priv fn job_in(s: State, name: str) -> Option<JobState> {
+    let r = s.row(JOBS, name) ?? return .None
+    (try std.json.decode<JobState>(r.body)).ok()
+}
+
+priv fn job_row(name: str, st: JobState, now: u64) -> Change { Change { table: JOBS, row: Row { id: name.clone(), owner: "", at: now, body: std.json.encode(st) } } }
+
+/// The zone's name that this computer knows. An unknown one is UTC to `date`, and the Jobs screen says so.
+priv fn zone_here(zone: str) -> str needs { std.sys.Fs } { if knows_zone(zone) { zone.clone() } else { newer_zone(zone) } }
+
+/// When `j` runs next after `now`.
+priv fn job_time(j: vein.Job, now: u64) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    if j.every == .Hour { return (now / HOUR + 1) * HOUR }
+    // If `date` doesn't answer, a day or a week from now is better than never.
+    next_time(j.at, if j.every == .Week { j.day.clone() } else { "" }, zone_here(j.zone), now) ?? now + (if j.every == .Week { 7 * DAY } else { DAY })
+}
+
+/// When something is to be done for `st`: its next run, or another try at the last one.
+priv fn wakes(st: JobState) -> u64 {
+    if st.runs.len() == 0 || st.runs[0].retry == 0 { return st.next }
+    if st.runs[0].state == "running" { st.runs[0].retry } else { std.num.min(st.runs[0].retry, st.next) }
+}
+
+// Doing what is due
+
+/// Does what is due. Asked too early it only compares two numbers, so anyone may ask, as often as they like.
+/// Someone who asks while this server is at work waits for the end, but one at a time: some clouds stop a
+/// server that has no request to answer, also in the middle of a run.
+pub fn do_due(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, stays: bool) needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    if !rules.public || rules.data.jobs.len() == 0 { return }
+    let now = now_ms()
+    let (mine, waits) = std.sync.Shared.with_mutex(db, { mut s =>
+        if s.jobs_busy { let first = stays && !s.jobs_waited; if first { s.jobs_waited = true }; return (false, first) }
+        if now < s.jobs_at { return (false, false) }
+        s.jobs_busy = true
+        (true, false)
+    })
+    if waits {
+        for _i in 0..BUDGET / 250 {
+            std.sys.Clock.sleep(std.time.millis(250))
+            if !std.sync.Shared.with_mutex(db, { mut s => s.jobs_busy }) { break }
+        }
+        std.sync.Shared.with_mutex(db, { mut s => s.jobs_waited = false })
+    }
+    if !mine { return }
+    // When the data can't be reached, the next try is soon, and not at every request.
+    let next = now + 10_000
+    defer std.sync.Shared.with_mutex(db, { mut s => s.jobs_busy = false; s.jobs_at = next })
+    next = round(db, rules, false)?
+}
+
+/// One visit to all jobs. The answer is when the next one is due.
+priv fn round(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, trial: bool) -> u64 needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let end = now_ms() + BUDGET
+    declare(db, rules.data.jobs, trial)?
+    let soon = now_ms() + DAY
+    for j in rules.data.jobs {
+        if now_ms() >= end { return now_ms() }
+        if take(db, j, false)? is .Some(got) { do_run(db, rules, j, got, trial, end)? }
+        if look(db, { s => job_in(s, j.name) })? is .Some(st) { soon = std.num.min(soon, wakes(st)) }
+    }
+    soon
+}
+
+/// Runs one job of a preview, now, because the person pressed a button. Every time counts as come.
+priv fn try_job(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, name: str) -> Reply needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    if rules.public { return refuse(403, "The jobs of a published app run on their own time.") }
+    let at = rules.data.jobs.find_index({ j => j.name == name }) ?? return refuse(404, "The app has no job $name.")
+    let j = rules.data.jobs[at].clone()
+    declare(db, rules.data.jobs, true)?
+    let .Some(got) = take(db, j, true)? else { return refuse(409, "That job is running already.") }
+    do_run(db, rules, j, got, true, now_ms() + BUDGET / 4)?
+    answer_json("{}")
+}
+
+/// Brings the record in line with what the app declares. A new job looks only ahead: what was there before
+/// it isn't summed up or reminded of, and a new cleanup waits a day, so that its owner can still stop it.
+priv fn declare(db: std.sync.Shared<std.sync.Mutex<State>>, jobs: Vec<vein.Job>, trial: bool) needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let now = now_ms()
+    if look(db, { s => is_declared(s, jobs, now) })? { return }
+    let fresh: Vec<JobState> = []
+    for j in jobs {
+        let old = look(db, { s => job_in(s, j.name) })?
+        let since = if old is .Some(st) { if stays_same(st, j, now) { st.since } else { now } } else { now }
+        let first = if j.does == .Cleanup { std.num.max(now, since + DAY) } else { now }
+        // In a preview everything is there to be tried, also what came before the job.
+        let start = if trial { 0 } else { now }
+        fresh.push(JobState { mark: random_hex(16)?, what: what_of(j), when: when_of(j), since: start, told: start, next: job_time(j, first) })
+    }
+    let _ = change(db, { s =>
+        let out: Vec<Change> = []
+        let marks: Vec<str> = []
+        for i in 0..fresh.len() {
+            let j = jobs[i]
+            let new = fresh[i].clone()
+            if job_in(s, j.name) is .Some(st) {
+                if stays_same(st, j, now) {
+                    marks.push(st.mark.clone())
+                    if st.when == new.when && st.gone == 0 { continue }
+                    new = st.clone()
+                    if st.when != fresh[i].when { new.next = fresh[i].next }
+                    new.when = fresh[i].when.clone()
+                    new.gone = 0
+                }
+            }
+            out.push(job_row(j.name, new, now))
+        }
+        for r in s.rows(JOBS) {
+            if jobs.any({ j => j.name == r.id }) { continue }
+            let st = job_in(s, r.id) ?? JobState { mark: "", what: "", when: "", since: 0, told: 0, next: 0, gone: 1 }
+            if st.gone == 0 || st.gone + HOUR >= now { marks.push(st.mark.clone()) }
+            if st.gone == 0 { st.gone = now; out.push(job_row(r.id, st, now)) }
+            else if st.gone + HOUR < now { out.push(Change { table: JOBS, gone: true, row: r.clone() }) }
+        }
+        for r in s.rows(REMINDED) { if !marks.contains(r.owner) { out.push(Change { table: REMINDED, gone: true, row: r.clone() }) } }
+        Plan { changes: move out, reply: answer_json("{}") }
+    })?
+}
+
+/// Whether the record already says what the app declares.
+priv fn is_declared(s: State, jobs: Vec<vein.Job>, now: u64) -> bool {
+    for j in jobs {
+        let st = job_in(s, j.name) ?? return false
+        if st.what != what_of(j) || st.when != when_of(j) || st.gone > 0 { return false }
+    }
+    // A job that is gone is marked first, and dropped at a look an hour later.
+    for r in s.rows(JOBS) {
+        if jobs.any({ j => j.name == r.id }) { continue }
+        let st = std.json.decode<JobState>(r.body) catch { _ => return false }
+        if st.gone == 0 || st.gone + HOUR < now { return false }
+    }
+    true
+}
+
+/// Whether `j` goes on with the record `st`. While a new version replaces an old one, both may look, and the
+/// old one doesn't know the job. That is no reason to begin again.
+priv fn stays_same(st: JobState, j: vein.Job, now: u64) -> bool { st.what == what_of(j) && (st.gone == 0 || st.gone + HOUR >= now) }
+
+/// Writes down that this server begins a run, or tries one again. `.None` when nothing is due or another server
+/// has it. The answer is the job's record, with the run at its front.
+priv fn take(db: std.sync.Shared<std.sync.Mutex<State>>, j: vein.Job, wanted: bool) -> Option<JobState> needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let now = now_ms()
+    let st = look(db, { s => job_in(s, j.name) })? ?? return .None
+    if !wanted && now < wakes(st) { return .None }
+    let next = job_time(j, now)
+    let no = Reply { status: 204 }
+    let r = change(db, { s =>
+        let st = job_in(s, j.name) ?? return Plan { reply: no.clone() }
+        let open = st.runs.len() > 0 && st.runs[0].retry > 0
+        if open && st.runs[0].state == "running" && now < st.runs[0].retry { return Plan { reply: no.clone() } }
+        if wanted || now >= st.next {
+            if open {
+                // The new run takes in what the old one left.
+                if st.runs[0].state == "running" { st.runs[0].note = "It stopped halfway." }
+                st.runs[0].state = "failed"
+                st.runs[0].retry = 0
+            }
+            // A row that is being saved right now may have an earlier time than the ones already here.
+            let until = if wanted { now } else { std.num.max(now - 60_000, st.told) }
+            let run = Run { due: if wanted { now } else { st.next }, at: now, from: st.told, until, retry: now + LEASE }
+            let runs: Vec<Run> = [run]
+            for x in st.runs { if runs.len() < KEPT_RUNS { runs.push(x.clone()) } }
+            st.runs = move runs
+            // However many times were missed, this is the one run for them.
+            st.next = next
+        } else if open && now >= st.runs[0].retry {
+            if st.runs[0].state == "running" && st.runs[0].tries >= TRIES {
+                st.runs[0].state = "failed"
+                st.runs[0].retry = 0
+                st.runs[0].note = "It stopped halfway $TRIES times."
+                return Plan { changes: [job_row(j.name, st, now)], reply: no.clone() }
+            }
+            st.runs[0].tries += 1
+            st.runs[0].at = now
+            st.runs[0].retry = now + LEASE
+            st.runs[0].state = "running"
+        } else { return Plan { reply: no.clone() } }
+        Plan { changes: [job_row(j.name, st, now)], reply: answer_json(std.json.encode(st)) }
+    })?
+    if r.status != 200 { return .None }
+    (try std.json.decode<JobState>(std.text.from_utf8_lossy(r.body))).ok()
+}
+
+/// Does a run that this server has taken, and writes down what it came to.
+priv fn do_run(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, j: vein.Job, had: JobState, trial: bool, end: u64) needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let run = had.runs[0].clone()
+    let came = match j.does {
+        .Summary => sum_up(db, rules, j, had.mark, run)?
+        .Reminder => remind(db, rules, j, had, trial, end)?
+        .Cleanup => clean(db, j, end)?
+    }
+    let now = now_ms()
+    let _ = change(db, { s =>
+        let nothing = Plan { reply: answer_json("{}") }
+        let st = job_in(s, j.name) ?? return nothing
+        // It took so long that someone else has the run now, or the job is another one.
+        if st.mark != had.mark || st.runs.len() == 0 || st.runs[0].at != run.at || st.runs[0].state != "running" { return nothing }
+        let over = came.counts && came.state == "waiting" && st.runs[0].tries >= TRIES
+        st.runs[0].state = if over { "failed" } else { came.state.clone() }
+        st.runs[0].note = came.note.clone()
+        st.runs[0].retry = if came.state == "waiting" && !over { now + came.wait } else { 0 }
+        if !came.counts { st.runs[0].tries -= 1 }
+        if came.told { st.told = std.num.max(st.told, run.until) }
+        Plan { changes: [job_row(j.name, st, now)], reply: answer_json("{}") }
+    })?
+}
+
+/// How long to wait after a try that failed: a minute, five, half an hour, two hours.
+priv fn pause(tries: u64) -> u64 { if tries <= 1 { 60_000 } else if tries == 2 { 300_000 } else if tries == 3 { 1_800_000 } else { 2 * HOUR } }
+
+priv fn many(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+// The three jobs
+
+/// Emails the owner the rows that were added since the last summary. Rows that no summary told of yet, because
+/// one failed, are in the next.
+priv fn sum_up(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, j: vein.Job, mark: str, run: Run) -> Came needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let new = look(db, { s => s.rows(j.table) })?
+    new.retain({ r => r.at > run.from && r.at <= run.until })
+    if new.len() == 0 { return Came { note: "Nothing new, so no email." } }
+    let text = ""
+    for i in 0..std.num.min(new.len(), LISTED) { text.push("${worded(j.text, new[i].body)}\n") }
+    if new.len() > LISTED { text.push("\nAnd ${new.len() - LISTED} more, which you can read in Lovablood under Database.\n") }
+    let line = one_line(worded(j.subject, "{\"count\":${new.len()}}"))
+    let to = rules.mail.owner.clone()
+    let sent = deliver(db, rules, to, line, text, digest("$mark ${run.due}"))
+    if !(sent is .HeldBack) { record(db, rules, j.name, to, line, text, said_of(sent), [])? }
+    match sent {
+        .Yes | .Preview => Came { note: "An email with ${many(new.len(), "new row")}." }
+        .NotSetUp => Came { state: "failed", note: "Resend isn't connected, so nothing was sent. The next summary has these rows too.", told: false }
+        .HeldBack => Came { state: "waiting", note: "The app sent too many emails in an hour, so this one waits.", wait: HOUR / 6, told: false, counts: false }
+        .Refused(why) => Came { state: "failed", note: "Resend refused it: $why", told: false }
+        .Failed(why) => Came { state: "waiting", note: "It didn't go out: $why", wait: pause(run.tries), told: false }
+    }
+}
+
+/// The time in a row's field, in seconds, as if its clock were in UTC. Only what a browser's fields of kind `date`
+/// and `datetime-local` give is one: `2026-12-27`, which means the start of that day, or `2026-12-27T14:30`.
+pub fn time_in(r: Row, field: str) -> Option<i64> {
+    let v = std.json.decode<std.json.Value>(r.body) catch { _ => return .None }
+    let x = v.get(field) ?? return .None
+    let text = x.as_str() ?? return .None
+    let b = std.bytes.of_str(text)
+    if b.len() != 10 && (b.len() != 16 || b[10] != 'T') { return .None }
+    // Cut at a byte: anything but a date has letters there that `parse_date` refuses.
+    if !text.is_char_boundary(10) { return .None }
+    let day = std.time.parse_date(text[0..10]) catch { _ => return .None }
+    let minutes = if b.len() == 16 { vein.minutes_of(text[11..16]) ?? return .None } else { 0 }
+    .Some(std.time.days_from_civil(day) * 86_400 + minutes.to_i64() * 60)
+}
+
+/// Whether to remind of a time by now, all in seconds on one clock. A time that had passed when the row was
+/// `added`, or when the app first had the job, is nothing to be reminded of.
+pub fn has_come(time: i64, added: i64, since: i64, now: i64) -> bool { time <= now && time > added && time > since }
+
+/// A moment in seconds, on a clock that is `ahead` of UTC.
+priv fn clock(ms: u64, ahead: i64) -> i64 { (ms / 1000).to_i64() + ahead }
+
+/// Emails each person who added a row whose time has come. A row counts once and for all, also when someone edits it
+/// later. A time that changes before the email went out is the one that counts.
+priv fn remind(db: std.sync.Shared<std.sync.Mutex<State>>, rules: Rules, j: vein.Job, had: JobState, trial: bool, end: u64) -> Came needs { Bucket, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Down } {
+    let now = now_ms()
+    let ahead = offset(zone_here(j.zone), (now / 1000).to_i64()) ?? 0
+    let (rows, reminded) = look(db, { s => (s.rows(j.table), s.rows(REMINDED)) })?
+    let there = Set.new<str>()
+    for r in rows { there.insert(r.id.clone()) }
+    let done = Set.new<str>()
+    let tidy: Vec<Change> = []
+    for r in reminded {
+        if r.owner != had.mark { continue }
+        // The row is gone, so nothing has to be known about it any more.
+        if there.contains(r.id[had.mark.len()..r.id.len()].clone()) { done.insert(r.id.clone()) } else { tidy.push(Change { table: REMINDED, gone: true, row: r.clone() }) }
+    }
+    let due: Vec<(i64, str)> = []
+    let late: u64 = 0
+    for r in rows {
+        if r.owner.len() == 0 || done.contains("${had.mark}${r.id}") { continue }
+        let time = time_in(r, j.field) ?? continue
+        if !trial && !has_come(time, clock(r.at, ahead), clock(had.since, ahead), clock(now, ahead)) { continue }
+        if !trial && time + LATE < clock(now, ahead) { late += 1; tidy.push(remembered(had.mark, r.id, now)); continue }
+        due.push((time, r.id.clone()))
+    }
+    if tidy.len() > 0 {
+        let _ = change(db, { s =>
+            // A backup may have brought the row back since, and then it still counts as reminded of.
+            let out: Vec<Change> = []
+            for c in tidy { if !c.gone || s.row(j.table, c.row.id[had.mark.len()..c.row.id.len()].clone()) is .None { out.push(c.clone()) } }
+            Plan { changes: move out, reply: answer_json("{}") }
+        })?
+    }
+    due.sort_by_key({ x => x.0 })
+
+    let (sent, refused, unconfirmed, held, failed, in_a_row, left) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false)
+    let why = ""
+    // Who had as many emails as one person may in an hour. Others behind them still get theirs.
+    let full: Vec<str> = []
+    for x in due {
+        if now_ms() >= end { left = true; break }
+        // Someone may have changed or deleted it since the list was made.
+        let (row, owner) = look(db, { s =>
+            let row = s.row(j.table, x.1)
+            (row.clone(), if row is .Some(r) { s.row("_users", r.owner) } else { Option<Row>.None })
+        })?
+        let .Some(r) = row else { continue }
+        let time = time_in(r, j.field) ?? continue
+        if !trial && time > clock(now, ahead) { continue }
+        let .Some(u) = owner else { continue }
+        let who = user_in(rules, u)
+        if full.contains(who.email) { held += 1; continue }
+        if who.unconfirmed { unconfirmed += 1; continue }
+        if !allow(db, "mail by jobs", JOB_MAILS, 3600) { held += 1; break }
+        let line = one_line(worded(j.subject, r.body))
+        let text = worded(j.text, r.body)
+        let came = deliver(db, rules, who.email, line, text, digest("${had.mark} ${r.id}"))
+        match came {
+            .NotSetUp => return Came { state: "failed", note: "Resend isn't connected, so nothing was sent. These reminders wait for the next run, for a week at most." }
+            .HeldBack => { held += 1; full.push(who.email.clone()); if full.len() >= 20 { break }; continue }
+            .Failed(x) => {
+                failed += 1
+                in_a_row += 1
+                why = x.clone()
+                if in_a_row >= 3 { left = true; break }
+                continue
+            }
+            .Refused(_) => refused += 1
+            .Yes | .Preview => sent += 1
+        }
+        in_a_row = 0
+        record(db, rules, j.name, who.email, line, text, said_of(came), [remembered(had.mark, r.id, now)])?
+    }
+    let note = if sent > 0 { "${many(sent, "reminder")}." } else if due.len() == 0 && late == 0 { if trial { "No row in ${j.table} that someone signed in added has a time in ${j.field}." } else { "Nobody to remind." } } else { "No reminder went out." }
+    if late > 0 { note.push(" ${many(late, "reminder")} would have come more than a week late, so nothing was sent.") }
+    if refused > 0 { note.push(" Resend refused ${many(refused, "address")}: see Emails.") }
+    if unconfirmed > 0 { note.push(" ${many(unconfirmed, "reminder")} can't go out until the person confirms their address.") }
+    if failed > 0 { note.push(" The others wait: $why.") }
+    if held > 0 { note.push(" The rest waits, because the app sent as many emails as it may in an hour.") }
+    if failed > 0 { return Came { state: "waiting", note, wait: pause(had.runs[0].tries) } }
+    if held > 0 { return Came { state: "waiting", note, wait: HOUR / 6, counts: false } }
+    if left { return Came { state: "waiting", note, wait: 1000, counts: false } }
+    Came { note }
+}
+
+/// That the person was reminded of this row.
+priv fn remembered(mark: str, row: str, now: u64) -> Change { Change { table: REMINDED, row: Row { id: "$mark$row", owner: mark.clone(), at: now, body: "{}" } } }
+
+/// Deletes the rows that were added too long ago. When a row was edited doesn't count.
+priv fn clean(db: std.sync.Shared<std.sync.Mutex<State>>, j: vein.Job, end: u64) -> Came needs { Bucket, std.sys.Clock, std.sys.Random } fails { Down } {
+    let days = "${many(j.days, "day")}"
+    // The declaration was checked when the app was built. This is what a mistake there would cost.
+    if j.days == 0 || !vein.plain_name(j.table) { return Came { state: "failed", note: "This cleanup says nothing about how old a row may become." } }
+    let now = now_ms()
+    let before = now - std.num.min(j.days * DAY, now)
+    let total: u64 = 0
+    loop {
+        let r = change(db, { s =>
+            let out: Vec<Change> = []
+            // Only the id counts for a row that goes, so the history doesn't get its content again.
+            for r in s.rows(j.table) { if r.at < before && out.len() < 1000 { out.push(Change { table: j.table.clone(), gone: true, row: Row { id: r.id.clone(), owner: "", at: r.at, body: "{}" } }) } }
+            let n = out.len()
+            Plan { changes: move out, reply: answer_json("$n") }
+        })?
+        let n = std.num.parse_u64(std.text.from_utf8_lossy(r.body)) ?? 0
+        total += n
+        if n < 1000 { return Came { note: if total == 0 { "No row was older than $days." } else { "Deleted ${many(total, "row")} older than $days." } } }
+        if now_ms() >= end { return Came { state: "waiting", note: "Deleted ${many(total, "row")}, and there are more.", wait: 1000, counts: false } }
+    }
+}
+
+// What the person sees
+
+/// The jobs that this version of the app declares, for Lovablood's Jobs screen.
+priv fn jobs_info(db: std.sync.Shared<std.sync.Mutex<State>>, jobs: Vec<vein.Job>, public: bool) -> Reply needs { Bucket, std.sys.Clock, std.sys.Fs } fails { Down } {
+    let now = now_ms()
+    let out: Vec<JobInfo> = []
+    for j in jobs {
+        let info = JobInfo { job: j.clone(), no_zone: j.zone.len() > 0 && !knows_zone(zone_here(j.zone)) }
+        if look(db, { s => job_in(s, j.name) })? is .Some(st) {
+            // Nothing in a preview runs by itself, so there it has no next time.
+            if public { info.next = st.next; info.wait = if st.next > now { st.next - now } else { 0 } }
+            for r in st.runs { info.ago.push(now - std.num.min(r.at, now)) }
+            info.runs = st.runs.clone()
+        }
+        out.push(info)
+    }
+    answer_json(std.json.encode(out))
+}
